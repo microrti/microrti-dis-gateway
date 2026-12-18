@@ -7,6 +7,11 @@ versions of MicroRTI, whose published crates it uses (`microrti-client` and `mic
 
 ## [Unreleased]
 
+### Added
+
+- Binaries on the GitHub releases for macOS (ARM and Intel), Windows (x86-64 and ARM) and Linux (x86-64
+  and ARM64, glibc and static musl), with shell and PowerShell installers.
+
 ## [0.1.0] - 2026-12-18
 
 ### Added
