@@ -7,6 +7,8 @@ versions of MicroRTI, whose published crates it uses (`microrti-client` and `mic
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-18
+
 ### Added
 
 - A gateway federate between a DIS network (IEEE 1278.1, versions 6 and 7; versions 4 and 5 tolerated) and
