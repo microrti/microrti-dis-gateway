@@ -1,0 +1,62 @@
+[package]
+name = "microrti-dis-gateway"
+description = "A DIS (IEEE 1278.1, versions 6 and 7) to HLA 4 gateway federate for MicroRTI: entities, weapons fire and detonations, radios, translated both ways through the RPR FOM 2.0, without echoes."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+readme = "README.md"
+keywords = ["hla", "dis", "rpr-fom", "simulation", "gateway"]
+categories = ["simulation", "network-programming"]
+license = "Apache-2.0"
+repository = "https://github.com/microrti/microrti-dis-gateway"
+homepage = "https://microrti.org"
+# The test executables are listed below ([[test]]).
+autotests = false
+
+[[bin]]
+name = "microrti-dis-gateway"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+bytes = { version = "1", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+# MicroRTI's federate library and HLA data encoding, from crates.io: the gateway uses their public API only.
+microrti-client = "0.7"
+microrti-encoding = "0.7"
+serde = { version = "1", features = ["derive"] }
+# The UDP socket: address reuse and multicast options set before the socket is bound (tokio already
+# builds it).
+socket2 = "0.6"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+# The integration tests run the gateway against an RTI in the test process, and one test against the
+# `microrti` server over the Federate Protocol.
+microrti-client = { version = "0.7", features = ["embedded"] }
+microrti = "0.7"
+# An independent implementation of IEEE 1278.1-2012 (BSD-2-Clause): what the codec writes it reads, and
+# what it writes the codec reads (tests/open_dis.rs).
+open-dis-rust = "1"
+# The local test against the RPR FOM 2.0 modules reads their datatypes.
+roxmltree = "0.21"
+
+# The files of tests/ are modules of one executable: one program to link, not one per file.
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# No debug information: smaller target directories and shorter links.
+[profile.dev]
+debug = false
+
+[profile.release]
+debug = false
+lto = "thin"

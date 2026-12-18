@@ -1,0 +1,11 @@
+microrti-dis-gateway - a DIS to HLA 4 gateway federate for MicroRTI, in Rust.
+Copyright 2026 The MicroRTI authors. Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+microrti-dis-gateway uses, to interoperate, the names of object classes, attributes, interaction classes,
+parameters and datatypes of the Real-time Platform Reference FOM 2.0 (SISO-STD-001.1-2015) and the bit
+positions of the DIS appearance and capabilities records of the SISO enumerations (SISO-REF-010). No file,
+datatype definition or text of these SISO products is included; the FOM modules are given to the gateway
+at run time.
+
+It is built on the MicroRTI crates (https://github.com/microrti/microrti), whose NOTICE lists the IEEE
+material they include.
