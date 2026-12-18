@@ -8,10 +8,28 @@ Part of [MicroRTI](https://microrti.org), an open-source implementation of HLA 4
 1516.1-2025 and 1516.2-2025) in Rust, and built on its published crates; the gateway has its own versions.
 Licensed under Apache-2.0.
 
+## Install
+
+Binaries for macOS, Windows and Linux, on x86-64 and ARM, are on the
+[releases page](https://github.com/microrti/microrti-dis-gateway/releases). The installers choose the one
+for your system and put `microrti-dis-gateway` where `cargo install` would:
+
+```sh
+# macOS and Linux
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/microrti/microrti-dis-gateway/releases/latest/download/microrti-dis-gateway-installer.sh | sh
+```
+
+```powershell
+# Windows
+powershell -ExecutionPolicy Bypass -Command "irm https://github.com/microrti/microrti-dis-gateway/releases/latest/download/microrti-dis-gateway-installer.ps1 | iex"
+```
+
+With Rust 1.88 or later: `cargo install microrti-dis-gateway`. The RTI, `microrti`, installs the same way
+([installing MicroRTI](https://microrti.org/docs/start/install/)).
+
 ## Quick start
 
 ```sh
-cargo install microrti microrti-dis-gateway                 # the RTI and the gateway
 microrti --listen tcp://127.0.0.1:15164                     # an RTI
 microrti-dis-gateway example-config > gateway.toml          # every key, with its default
 # edit [hla] fom_modules: the RPR FOM 2.0 modules (see "The RPR FOM modules" below)
