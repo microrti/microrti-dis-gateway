@@ -35,8 +35,11 @@ microrti-dis-gateway example-config > gateway.toml          # every key, with it
 # edit [hla] fom_modules: the RPR FOM 2.0 modules (see "The RPR FOM modules" below)
 microrti-dis-gateway run --config gateway.toml
 microrti-dis-gateway inject --to 127.0.0.1:3000             # DIS test traffic for 10 seconds
-microrti-dis-gateway dump --port 3000                       # one line per PDU heard
 ```
+
+`microrti-dis-gateway dump --port 3000` prints one line per PDU heard on a port. Run it before `inject` and
+while the gateway is stopped, or on another computer of the exercise: on one computer, a datagram sent to one
+address goes to one program only, and the gateway takes it.
 
 `run` reads the configuration file, then its command line options override it (`--rti`, `--federation`,
 `--fom`, `--exercise`, `--port`, `--multicast GROUP`, `--broadcast ADDRESS`, `--unicast HOST:PORT`,
