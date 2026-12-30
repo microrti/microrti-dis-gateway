@@ -5,7 +5,9 @@ tolerated) and an HLA 4 federation execution that uses the RPR FOM 2.0. One bina
 with the tools to try it: `inject` sends DIS test traffic, `dump` shows the DIS traffic of an exercise.
 
 Part of [MicroRTI](https://microrti.org), an open-source implementation of HLA 4 (IEEE Std 1516-2025,
-1516.1-2025 and 1516.2-2025) in Rust, and built on its published crates; the gateway has its own versions.
+1516.1-2025 and 1516.2-2025) in Rust, and built on its published crates, 0.8 for this version; the gateway
+has its own versions. It speaks the standard Federate Protocol, and was tried with the `microrti` servers
+0.7.3 and 0.8.3.
 Licensed under Apache-2.0.
 
 ## Install
@@ -127,8 +129,11 @@ gateway; an object discovered in the federation is sent to DIS. Four layers keep
   position and orientation extrapolated by its dead reckoning algorithm; transmitters and receivers every
   `timing.radio_heartbeat` (2 s). When it is removed, a last Entity State says it is deactivated (a
   transmitter goes off).
-* When the link to the RTI is lost, the federation's entities are deactivated on DIS, and the gateway joins
-  again after `hla.reconnect_interval`, registering every live DIS object again. At start-up, an RTI that
+* When the federation is lost, its entities are deactivated on DIS, and the gateway joins again after
+  `hla.reconnect_interval`, registering every live DIS object again. A broken connection does not lose it at
+  once: the federate library first tries to resume the session, for `FED_TIMEOUT_RECONNECT`, 600 seconds by
+  default, or until an RTI that does not know the session answers. To give up sooner:
+  `settings = ["FED_TIMEOUT_RECONNECT=30"]` in `[hla]`. At start-up, an RTI that
   cannot be reached or a FOM without the RPR classes stops the gateway with an error.
 * A late joiner that asks for the values of the gateway's objects (Request Attribute Value Update) gets them.
 
