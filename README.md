@@ -7,7 +7,7 @@ with the tools to try it: `inject` sends DIS test traffic, `dump` shows the DIS 
 Part of [MicroRTI](https://microrti.org), an open-source implementation of HLA 4 (IEEE Std 1516-2025,
 1516.1-2025 and 1516.2-2025) in Rust, and built on its published crates, 0.8 for this version; the gateway
 has its own versions. It speaks the standard Federate Protocol, and was tried with the `microrti` servers
-0.7.3 and 0.8.3.
+0.7.3 and 0.8.4.
 Licensed under Apache-2.0.
 
 ## Install

@@ -11,7 +11,7 @@ versions of MicroRTI, whose published crates it uses (`microrti-client` and `mic
 
 ### Changed
 
-- Built on the MicroRTI crates 0.8 (`microrti-client`, `microrti-encoding`), 0.8.3 for the binaries. The
+- Built on the MicroRTI crates 0.8 (`microrti-client`, `microrti-encoding`), 0.8.4 for the binaries. The
   command line, the configuration file and what crosses the gateway stay the same. On Windows, a connection
   to the RTI is now tried again when the system has no local port to give (error 10055).
 - **Breaking** for code that uses the crate as a library: `app::AmbassadorFactory`, `hla::Federate` and the
