@@ -134,7 +134,7 @@ gateway; an object discovered in the federation is sent to DIS. Four layers keep
   once: the federate library first tries to resume the session, for `FED_TIMEOUT_RECONNECT`, 600 seconds by
   default, or until an RTI that does not know the session answers. To give up sooner:
   `settings = ["FED_TIMEOUT_RECONNECT=30"]` in `[hla]`. At start-up, an RTI that
-  cannot be reached or a FOM without the RPR classes stops the gateway with an error.
+  cannot be reached, a FOM without the RPR classes or the RPR FOM 3.0 stops the gateway with an error.
 * A late joiner that asks for the values of the gateway's objects (Request Attribute Value Update) gets them.
 
 ## Older simulators
@@ -170,18 +170,26 @@ needs and says which parts are missing. `microrti-dis-gateway test-fom` prints a
 attribute and parameter names and every value typed `HLAopaqueData`, for trying the gateway without the RPR
 FOM; federates that use the real RPR FOM cannot share a federation with it.
 
+The RPR FOM 3.0 (SISO-STD-001.1-2025) is not supported: many of its names are those of version 2.0, with other
+datatypes, so that the values of the gateway would be read wrong. The gateway recognizes it in the
+federation (the interaction class `Fire.WeaponFire`, or the attribute `VariableParametersArray` of
+`PhysicalEntity`), refuses to start with an error that says so, and leaves behind no federation execution of
+its own.
+
 ## Tests
 
 ```sh
 cargo test
-MICRORTI_RPR_FOM_DIR=/path/to/RPR-FOM-v2.0 cargo test --test integration rpr_fom:: -- --ignored
+MICRORTI_RPR_FOM_DIR=/path/to/RPR-FOM-v2.0 MICRORTI_RPR_FOM_3_DIR=/path/to/RPR-FOM-v3.0 \
+    cargo test --test integration rpr_fom:: -- --ignored
 ```
 
 The first runs the unit tests and the integration tests: binary round trips of every translated PDU in DIS 6
 and 7 and their comparison with open-dis-rust, the core alone (anti-echo, timeouts, heartbeats, loss and
 return of the federation), and the running gateway against an RTI in the test process and against the
-`microrti` server, with a DIS peer on the loopback interface. The second, local, checks every datatype the gateway encodes against the real RPR FOM
-2.0 modules and runs the gateway on them.
+`microrti` server, with a DIS peer on the loopback interface. The second, local, checks every datatype the
+gateway encodes against the real RPR FOM 2.0 modules, runs the gateway on them, and checks that it refuses
+those of version 3.0.
 
 ## Validation
 
@@ -217,8 +225,5 @@ Not verified yet:
   the body acceleration turned into world axes by the starting orientation, and the velocity taken in
   world axes; whether every version of DIS gives the velocity of these algorithms in world axes has not
   been checked against the standard.
-* The RPR FOM 3.0 (SISO-STD-001.1-2025) is not supported. It keeps enough names of version 2.0 for the gateway
-  to join with a warning about the missing parts, but its datatypes differ: the values would be wrong. Give
-  the gateway the modules of version 2.0 only.
 * No HLA time management: DIS is real time, and so is the gateway.
 * IPv4 only on the DIS side.

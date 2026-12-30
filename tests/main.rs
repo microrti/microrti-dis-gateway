@@ -6,6 +6,7 @@ mod common;
 mod anti_echo;
 mod bridge;
 mod entities;
+mod fom_version;
 mod lifecycle;
 mod open_dis;
 mod radio;

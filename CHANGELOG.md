@@ -16,12 +16,18 @@ versions of MicroRTI, whose published crates it uses (`microrti-client` and `mic
   to the RTI is now tried again when the system has no local port to give (error 10055).
 - **Breaking** for code that uses the crate as a library: `app::AmbassadorFactory`, `hla::Federate` and the
   other parts that show types of `microrti-client` now show those of its version 0.8.
+- The gateway refuses to start in a federation on the RPR FOM 3.0 (SISO-STD-001.1-2025), which it does not
+  support, and says so. It started with a warning about missing parts, because the names it needs are in both
+  versions, and wrote values in the datatypes of version 2.0, the position among them, that a federate on
+  version 3.0 cannot decode.
+- When the gateway cannot start in a federation execution it has just created, because of its FOM, it destroys
+  it. The next start, with other modules, no longer finds it.
 
 ### Added
 
 - A test of the running gateway through the loss of its RTI and its replacement by another one.
 - The README says how long the gateway tries to resume a lost session before it gives it up, and which
-  versions of the MicroRTI server it was tried with. It also says that the RPR FOM 3.0 is not supported.
+  versions of the MicroRTI server it was tried with.
 
 ## [0.1.1] - 2026-12-18
 

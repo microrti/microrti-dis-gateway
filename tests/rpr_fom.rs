@@ -6,6 +6,9 @@
 //!     cargo test -p microrti-dis-gateway --test integration rpr_fom:: -- --ignored
 //! ```
 //!
+//! `MICRORTI_RPR_FOM_3_DIR` names the modules of the RPR FOM 3.0 in the same way, for the test that the
+//! gateway refuses them.
+//!
 //! The first test checks that the datatypes of the attributes and parameters the gateway writes have, in
 //! the FOM, the layout its encoders produce. The second runs the gateway with the modules.
 
@@ -17,19 +20,26 @@ use microrti_dis_gateway::dis::pdu::Body;
 use microrti_dis_gateway::dis::wire::EntityId;
 use microrti_dis_gateway::rpr::{EntityAttributes, ObjectClass, attr};
 
-use crate::common::{Harness, ground_vehicle};
+use microrti_client::embedded::{EmbeddedRti, RtiConfig};
+
+use crate::common::{Harness, ground_vehicle, unique};
 use crate::entities::aircraft;
+use crate::fom_version::refusal;
 
 fn modules() -> Vec<PathBuf> {
-    let directory =
-        std::env::var_os("MICRORTI_RPR_FOM_DIR").expect("MICRORTI_RPR_FOM_DIR names the RPR FOM 2.0 modules");
+    modules_in("MICRORTI_RPR_FOM_DIR")
+}
+
+/// The XML modules in the directory an environment variable names.
+fn modules_in(variable: &str) -> Vec<PathBuf> {
+    let directory = std::env::var_os(variable).unwrap_or_else(|| panic!("{variable} names no directory"));
     let mut files: Vec<PathBuf> = std::fs::read_dir(directory)
-        .expect("read MICRORTI_RPR_FOM_DIR")
+        .unwrap_or_else(|error| panic!("read {variable}: {error}"))
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| path.extension().is_some_and(|extension| extension == "xml"))
         .collect();
     files.sort();
-    assert!(!files.is_empty(), "no XML module in MICRORTI_RPR_FOM_DIR");
+    assert!(!files.is_empty(), "no XML module in {variable}");
     files
 }
 
@@ -375,4 +385,14 @@ async fn the_gateway_runs_on_the_rpr_fom_modules() {
         .await
         .expect("the federation entity reaches DIS");
     harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the RPR FOM 3.0 modules: set MICRORTI_RPR_FOM_3_DIR, run with --ignored"]
+async fn the_gateway_refuses_the_rpr_fom_3_modules() {
+    let files: Vec<String> =
+        modules_in("MICRORTI_RPR_FOM_3_DIR").iter().map(|path| path.display().to_string()).collect();
+    let embedded = EmbeddedRti::new(RtiConfig::default());
+    let reason = refusal(&embedded, &unique("rpr3"), files, true).await;
+    assert!(reason.contains("RPR FOM 3.0") && reason.contains("Fire.WeaponFire"), "{reason}");
 }

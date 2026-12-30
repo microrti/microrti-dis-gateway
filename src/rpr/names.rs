@@ -579,6 +579,14 @@ impl fmt::Display for InteractionClass {
     }
 }
 
+/// An interaction class of the RPR FOM 3.0 (SISO-STD-001.1-2025) that the RPR FOM 2.0 does not have: with
+/// [`RPR_FOM_3_ATTRIBUTE`], how the two versions are told apart. The names the gateway cannot work without
+/// are in both, with other datatypes.
+pub const RPR_FOM_3_INTERACTION: &str = "HLAinteractionRoot.Fire.WeaponFire";
+
+/// An attribute of the RPR FOM 3.0 that the RPR FOM 2.0 does not have, and its object class.
+pub const RPR_FOM_3_ATTRIBUTE: (ObjectClass, &str) = (ObjectClass::PhysicalEntity, "VariableParametersArray");
+
 /// A FOM module (IEEE 1516-2025 format) that declares the classes, attributes and parameters of this
 /// module with the predefined datatype `HLAopaqueData`, for tests and demonstrations without the RPR FOM
 /// files: the gateway works with it, but federates that use the real RPR FOM 2.0 modules cannot share a

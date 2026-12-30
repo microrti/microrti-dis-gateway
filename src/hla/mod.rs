@@ -27,7 +27,7 @@ use microrti_client::{
 use tracing::{debug, info, warn};
 
 use crate::bridge::{HlaCommand, HlaEvent, ObjectKey};
-use crate::rpr::names::attributes_of;
+use crate::rpr::names::{RPR_FOM_3_ATTRIBUTE, RPR_FOM_3_INTERACTION, attributes_of};
 use crate::rpr::{AttributeName, AttributeValues, InteractionClass, ObjectClass, ParameterValues, attr};
 
 /// What the federate tells the gateway's loop.
@@ -202,6 +202,27 @@ impl HandleTable {
             })
             .collect()
     }
+}
+
+/// Refuses a federation execution on the RPR FOM 3.0: it has the names the gateway cannot work without, but
+/// not their datatypes, so that every federate would read wrong values.
+fn refuse_rpr_fom_3(rti: &RtiAmbassador, federation: &str) -> Result<()> {
+    let (class, attribute) = RPR_FOM_3_ATTRIBUTE;
+    let found = if rti.get_interaction_class_handle(RPR_FOM_3_INTERACTION).is_ok() {
+        RPR_FOM_3_INTERACTION.to_owned()
+    } else if rti
+        .get_object_class_handle(&class.name())
+        .is_ok_and(|handle| rti.get_attribute_handle(&handle, attribute).is_ok())
+    {
+        format!("{}.{attribute}", class.name())
+    } else {
+        return Ok(());
+    };
+    bail!(
+        "federation execution {federation} uses the RPR FOM 3.0 (it has {found}); this gateway supports the \
+         RPR FOM 2.0 only, whose datatypes differ: name the modules of version 2.0 in hla.fom_modules (--fom) \
+         and join a federation execution created with them"
+    )
 }
 
 /// How to connect and join.
@@ -462,6 +483,27 @@ impl Federate {
             }
         }
         let modules: &[FomModule] = if created { &[] } else { &options.fom_modules };
+        let entered = Self::enter(rti, shared, options, modules);
+        if entered.is_err() {
+            // Nothing stays behind: a federation execution created here with a FOM the gateway refuses would
+            // be there at its next start, with the right modules.
+            if rti.is_joined() {
+                let _ = rti.resign_federation_execution(ResignAction::DeleteObjectsThenDivest);
+            }
+            if created {
+                let _ = rti.destroy_federation_execution(&options.federation);
+            }
+        }
+        entered
+    }
+
+    /// Joins, checks the FOM, publishes and subscribes.
+    fn enter(
+        rti: &RtiAmbassador,
+        shared: &Shared,
+        options: &JoinOptions,
+        modules: &[FomModule],
+    ) -> Result<()> {
         let joined = rti
             .join_federation_execution_with_name_and_modules(
                 &options.federate_name,
@@ -476,6 +518,7 @@ impl Federate {
                 )
             })?;
         let _ = shared.own.set(joined.federate_handle);
+        refuse_rpr_fom_3(rti, &options.federation)?;
         let table = HandleTable::resolve(rti);
         table.check_essentials()?;
         if !table.missing.is_empty() {
