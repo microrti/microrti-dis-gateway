@@ -44,6 +44,8 @@ microrti = "0.8"
 open-dis-rust = "1"
 # The local test against the RPR FOM 2.0 modules reads their datatypes.
 roxmltree = "0.21"
+# The digests of what version 0.2.0 did (tests/reference.rs).
+sha2 = "0.11"
 
 # The files of tests/ are modules of one executable: one program to link, not one per file.
 [[test]]

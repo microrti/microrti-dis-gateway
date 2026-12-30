@@ -11,6 +11,7 @@ mod fom_version;
 mod lifecycle;
 mod open_dis;
 mod radio;
+mod reference;
 mod rpr_fom;
 mod server;
 mod warfare;
