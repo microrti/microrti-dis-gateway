@@ -23,6 +23,7 @@ use crate::bridge::{Bridge, BridgeConfig, Moment, Output, Stats};
 use crate::config::{Config, seconds};
 use crate::hla::{EventSender, Federate, FederateCounters, FromHla, JoinOptions, fom_module};
 use crate::net::describe;
+use crate::rpr::RprVersion;
 
 /// Makes the RTI ambassador of each connection: [`RtiAmbassador::new`] for a networked RTI, an
 /// embedded RTI's ambassador in tests.
@@ -126,7 +127,7 @@ impl Gateway {
             "gateway started"
         );
         let mut bridge = Bridge::new(BridgeConfig::from_config(&config));
-        bridge.hla_connected(Moment::current());
+        bridge.hla_connected(RprVersion::V2, Moment::current());
         Ok(Gateway {
             destinations: endpoint.destinations.clone(),
             config,
@@ -217,7 +218,7 @@ impl Gateway {
                                 info!("joined the federation again");
                                 self.federate = Some(federate);
                                 self.incoming = incoming;
-                                self.bridge.hla_connected(Moment::current());
+                                self.bridge.hla_connected(RprVersion::V2, Moment::current());
                             }
                             Ok(Err(error)) => {
                                 warn!("cannot join the federation again: {error:#}");

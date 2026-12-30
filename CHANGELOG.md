@@ -11,6 +11,14 @@ versions of MicroRTI, whose published crates it uses (`microrti-client` and `mic
 
 - `rpr::v3`: the names, the datatypes and the user-supplied tag of the RPR FOM 3.0. The gateway does not run on
   that version yet, and still refuses it.
+- The entities on the RPR FOM 3.0, in the core of the gateway (`dis::mapping::v3`): one attribute for each field of
+  the appearance and of the capabilities, the live, virtual or constructive indicator of the PDU status, the other
+  parameters of dead reckoning, separations, entity types and associations beside the articulated and attached
+  parts. Dead reckoning algorithms 6 to 9 move an entity along its own axes. An entity of a kind without an object
+  class is not registered: it is counted, and the first of each kind is logged.
+- `hla.variable_parameters`: how the articulated parts are written in the RPR FOM 3.0, whose standard contradicts
+  itself. The gateway reads four layouts whatever this setting is.
+- Statistics: entities without an object class, and times when a simulator's clock was too far off to be followed.
 - `dis::timestamp`: the dates that the RPR FOM 3.0 wants where DIS has a time past the hour, chosen simulator by
   simulator, and the way back.
 
@@ -20,6 +28,9 @@ versions of MicroRTI, whose published crates it uses (`microrti-client` and `mic
   `ObjectClass::all(version)` and `InteractionClass::all(version)` replace the constants `ALL`;
   `InteractionClass::name`, `InteractionClass::parameters`, `names::attributes_of` and
   `hla::HandleTable::resolve` take a version.
+- For the same code: `Bridge::hla_connected` takes the version of the RPR FOM too, and
+  `mapping::entity_update_attributes` is gone, because the core now applies an Entity State Update to the last
+  Entity State. What goes to the federation and to DIS on the RPR FOM 2.0 is the same, octet for octet.
 
 ## [0.2.1] - 2026-12-30
 

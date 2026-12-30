@@ -144,7 +144,7 @@ impl Player {
             ["at", milliseconds] => {
                 self.at = self.start.after(Duration::from_millis(milliseconds.parse().expect("a time")));
             }
-            ["connected"] => self.bridge.hla_connected(self.at),
+            ["connected"] => self.bridge.hla_connected(V2, self.at),
             ["lost"] => self.bridge.hla_lost(self.at),
             ["shutdown"] => self.bridge.shutdown(self.at),
             ["tick"] => self.bridge.on_tick(self.at),

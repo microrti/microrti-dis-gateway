@@ -56,6 +56,12 @@ pub struct Stats {
     pub unreadable_values: u64,
     /// Heartbeats sent to DIS for objects of the federation.
     pub heartbeats: u64,
+    /// DIS entities that are not in the federation because its RPR FOM has no object class for them, by entity
+    /// kind.
+    pub without_class: BTreeMap<u8, u64>,
+    /// Times a simulator was given another hour, its clock being more than three quarters of an hour from that of
+    /// the gateway (RPR FOM 3.0, whose dates have an hour that DIS timestamps do not give).
+    pub hours_chosen_again: u64,
 }
 
 impl Stats {
@@ -69,6 +75,11 @@ impl Stats {
             counts.iter().map(|(kind, count)| format!("{} {count}", pdu_type_name(*kind))).collect();
         if parts.is_empty() { "none".to_owned() } else { parts.join(", ") }
     }
+
+    fn by_kind(counts: &BTreeMap<u8, u64>) -> String {
+        let parts: Vec<String> = counts.iter().map(|(kind, count)| format!("kind {kind}: {count}")).collect();
+        if parts.is_empty() { "none".to_owned() } else { parts.join(", ") }
+    }
 }
 
 impl fmt::Display for Stats {
@@ -79,7 +90,8 @@ impl fmt::Display for Stats {
              malformed {}, datagram faults {}, lengths repaired {}, not translated {} ({}), switched off {}; \
              DIS out: {} PDUs ({}), heartbeats {}, encode errors {}; federation out: registered {}, updates {}, \
              interactions {}, timed out {}, deactivated {}; federation in: discovered {}, removed {}, \
-             interactions {}, conflicts {}, from DIS through a gateway {}, unreadable values {}",
+             interactions {}, conflicts {}, from DIS through a gateway {}, unreadable values {}; \
+             entities without an object class {} ({}), hours chosen again {}",
             self.datagrams_in,
             Self::total(&self.pdus_in),
             Self::by_type(&self.pdus_in),
@@ -107,6 +119,9 @@ impl fmt::Display for Stats {
             self.conflicts,
             self.from_other_gateways,
             self.unreadable_values,
+            Self::total(&self.without_class),
+            Self::by_kind(&self.without_class),
+            self.hours_chosen_again,
         )
     }
 }

@@ -62,7 +62,7 @@ pub struct EntityAttributes {
     pub flags: BTreeMap<Flag, bool>,
 }
 
-fn put<T: Encode>(
+pub(super) fn put<T: Encode>(
     values: &mut AttributeValues,
     class: ObjectClass,
     attribute: AttributeName,
@@ -75,7 +75,7 @@ fn put<T: Encode>(
     }
 }
 
-fn take<T: Decode>(
+pub(super) fn take<T: Decode>(
     values: &AttributeValues,
     attribute: AttributeName,
     issues: &mut Vec<AttributeIssue>,

@@ -449,7 +449,7 @@ impl Flag {
 pub fn attributes_of(version: RprVersion, class: ObjectClass) -> Vec<AttributeName> {
     let all = match version {
         RprVersion::V2 => attributes_of_version_2(),
-        RprVersion::V3 => v3::names::ATTRIBUTES.to_vec(),
+        RprVersion::V3 => v3::names::ATTRIBUTES.iter().copied().chain(v3::appearance::attributes()).collect(),
     };
     all.into_iter().filter(|a| class.is_a(a.class)).collect()
 }

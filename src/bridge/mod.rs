@@ -27,6 +27,9 @@
 //! least once per heartbeat, its position extrapolated by its dead reckoning algorithm; when it is
 //! removed, a last Entity State says it is deactivated. When the link to the federation is lost, every
 //! federation object is deactivated on DIS; when it comes back, every DIS object is registered again.
+//!
+//! A federation execution uses the RPR FOM 2.0 or 3.0 ([`RprVersion`]), whose octets differ: the values the
+//! federation has are made again from the last PDUs when the next one does not use the same.
 
 pub mod echo;
 pub mod stats;
@@ -46,15 +49,20 @@ use crate::dis::names::pdu_type_name;
 use crate::dis::pdu::{
     self, Body, Detonation, EntityState, EntityStateUpdate, Fire, Receiver, Signal, Transmitter,
 };
-use crate::dis::timestamp::timestamp_at;
-use crate::dis::wire::EntityId;
-use crate::geo::{DeadReckoning, EulerAngles, KinematicState, Vector3, extrapolate};
-use crate::rpr::datatypes::{Spatial, Vector32, WorldLocation};
-use crate::rpr::encoding::RtiObjectId;
+use crate::dis::timestamp::{SimulatorClocks, timestamp_at, timestamp_of};
+use crate::dis::wire::{EntityId, SimulationAddress};
+use crate::geo::{
+    DeadReckoning, EulerAngles, KinematicState, Vector3, extrapolate, extrapolate_in_body_axes,
+};
+use crate::rpr::datatypes::{EntityIdentifier, Spatial, Vector32, WorldLocation};
+use crate::rpr::encoding::{RtiObjectId, from_bytes};
 use crate::rpr::radio::{RadioSignal, ReceiverAttributes, TransmitterAttributes};
+use crate::rpr::v3::datatypes::{OtherParameters, SpatialVariant};
+use crate::rpr::v3::parameters::Layout;
+use crate::rpr::v3::tag::UserTag;
 use crate::rpr::{
     AttributeName, AttributeValues, EntityAttributes, InteractionClass, MunitionDetonation, ObjectClass,
-    ParameterValues, WeaponFire, class_of,
+    ParameterValues, RprVersion, WeaponFire, attr, class_of, v3,
 };
 
 pub use echo::EchoFilter;
@@ -75,6 +83,8 @@ pub struct BridgeConfig {
     pub legacy: Legacy,
     /// What is translated.
     pub translate: TranslateConfig,
+    /// RPR FOM 3.0: how `VariableParametersArray` is written.
+    pub variable_parameters: Layout,
     /// Silence after which a DIS entity is deleted.
     pub entity_timeout: Duration,
     /// Silence after which a DIS transmitter or receiver is deleted.
@@ -101,6 +111,7 @@ impl BridgeConfig {
             },
             legacy: Legacy::new(config.legacy.clean_marking, &config.legacy.senders),
             translate: config.translate.clone(),
+            variable_parameters: config.hla.variable_parameters,
             entity_timeout: seconds(config.timing.entity_timeout),
             radio_timeout: seconds(config.timing.radio_timeout),
             heartbeat: seconds(config.timing.heartbeat),
@@ -337,13 +348,34 @@ pub fn tag_timestamp(tag: &[u8]) -> Option<u32> {
     u32::from_str_radix(digits, 16).ok()
 }
 
+/// What the last PDUs said of a DIS object.
+#[derive(Clone, Debug)]
+enum DisState {
+    /// An Entity State, with what the Entity State Updates after it changed, and its PDU status.
+    Entity(Box<EntityState>, u8),
+    Transmitter(Box<Transmitter>),
+    Receiver(Receiver),
+}
+
+/// When a PDU was sent, and when it came.
+#[derive(Clone, Copy, Debug)]
+struct Heard {
+    /// The DIS timestamp.
+    timestamp: u32,
+    /// The date it stands for, microseconds since 1970-01-01T00:00:00Z.
+    date: i64,
+    at: Moment,
+}
+
 /// A DIS object registered (or being registered) in the federation.
 #[derive(Debug)]
 struct DisObject {
     key: ObjectKey,
-    class: ObjectClass,
+    /// Its object class; none if the RPR FOM of the federation has no class for it, which then does not see it.
+    class: Option<ObjectClass>,
     name: String,
-    last_heard: Instant,
+    state: DisState,
+    last_heard: Heard,
     /// The values the federation has.
     sent: AttributeValues,
     /// Whether it is registered in the current session with the federation.
@@ -365,6 +397,7 @@ enum Kind {
 #[derive(Debug)]
 struct HlaObject {
     kind: Kind,
+    class: ObjectClass,
     name: String,
     values: AttributeValues,
     /// Its DIS identity, once its values give one.
@@ -384,6 +417,10 @@ struct HlaObject {
 #[derive(Debug)]
 pub struct Bridge {
     config: BridgeConfig,
+    /// The RPR FOM of the federation execution, the last one while the link is down.
+    version: RprVersion,
+    /// What dates the PDUs.
+    clocks: SimulatorClocks,
     echo: EchoFilter,
     dis_objects: BTreeMap<DisKey, DisObject>,
     dis_by_key: BTreeMap<ObjectKey, DisKey>,
@@ -409,6 +446,8 @@ impl Bridge {
         Bridge {
             echo: EchoFilter::new(config.echo_window, ECHO_CAPACITY),
             config,
+            version: RprVersion::V2,
+            clocks: SimulatorClocks::default(),
             dis_objects: BTreeMap::new(),
             dis_by_key: BTreeMap::new(),
             dis_by_name: BTreeMap::new(),
@@ -436,7 +475,8 @@ impl Bridge {
 
     /// How many DIS objects are in the federation, and how many federation objects are on DIS.
     pub fn object_counts(&self) -> (usize, usize) {
-        (self.dis_objects.len(), self.hla_objects.len())
+        let in_federation = self.dis_objects.values().filter(|object| object.class.is_some()).count();
+        (in_federation, self.hla_objects.len())
     }
 
     /// Whether the link to the federation is up.
@@ -446,14 +486,38 @@ impl Bridge {
 
     // ---- the federation link ----
 
-    /// The link to the federation is up: every DIS object is registered (again).
-    pub fn hla_connected(&mut self, at: Moment) {
+    /// The link to a federation that uses this version of the RPR FOM is up: every DIS object is registered
+    /// (again).
+    pub fn hla_connected(&mut self, version: RprVersion, at: Moment) {
         self.hla_up = true;
-        let tag = timestamp_tag(self.now_timestamp(at));
         let keys: Vec<DisKey> = self.dis_objects.keys().copied().collect();
-        for key in keys {
-            self.register(key, tag.clone());
+        if version != self.version {
+            self.version = version;
+            // Entities first, then transmitters, then receivers (the order of the keys): each names the ones before.
+            for key in &keys {
+                self.translate_again(key);
+            }
         }
+        let now = timestamp_tag(self.now_timestamp(at));
+        for key in keys {
+            let tag = match (version, self.dis_objects.get(&key)) {
+                (RprVersion::V3, Some(object)) => self.tag(&object.last_heard),
+                _ => now.clone(),
+            };
+            self.register(key, tag);
+        }
+    }
+
+    /// Makes the class and the values of a DIS object again, for another version of the RPR FOM.
+    fn translate_again(&mut self, key: &DisKey) {
+        let Some(object) = self.dis_objects.get(key) else { return };
+        let made = self.translated(&object.state);
+        if made.is_none() {
+            let state = object.state.clone();
+            self.count_without_class(&state);
+        }
+        let Some(object) = self.dis_objects.get_mut(key) else { return };
+        (object.class, object.sent) = made.map_or_else(Default::default, |(class, sent)| (Some(class), sent));
     }
 
     /// The link to the federation is lost: every federation object leaves DIS, every DIS object will be
@@ -542,19 +606,51 @@ impl Bridge {
             self.stats.switched_off += 1;
             return;
         }
-        let tag = timestamp_tag(header.timestamp);
+        let entities = self.config.translate.entities;
+        // Only the entities go to the RPR FOM 3.0 yet.
+        let version_2 = self.version == RprVersion::V2;
+        let warfare = self.config.translate.warfare && version_2;
+        let radio = self.config.translate.radio && version_2;
+        let heard = self.heard(sender(&decoded.body), header.timestamp, at);
         match decoded.body {
-            Body::EntityState(pdu) if self.config.translate.entities => self.entity_state(&pdu, tag, at),
-            Body::EntityStateUpdate(pdu) if self.config.translate.entities => {
-                self.entity_state_update(&pdu, tag, at)
-            }
-            Body::Fire(pdu) if self.config.translate.warfare => self.fire(&pdu, tag),
-            Body::Detonation(pdu) if self.config.translate.warfare => self.detonation(&pdu, tag),
-            Body::Transmitter(pdu) if self.config.translate.radio => self.transmitter(&pdu, tag, at),
-            Body::Signal(pdu) if self.config.translate.radio => self.signal(&pdu, tag),
-            Body::Receiver(pdu) if self.config.translate.radio => self.receiver(&pdu, tag, at),
+            Body::EntityState(pdu) if entities => self.entity_state(pdu, header.status, heard),
+            Body::EntityStateUpdate(pdu) if entities => self.entity_state_update(&pdu, heard),
+            Body::Fire(pdu) if warfare => self.fire(&pdu, self.tag(&heard)),
+            Body::Detonation(pdu) if warfare => self.detonation(&pdu, self.tag(&heard)),
+            Body::Transmitter(pdu) if radio => self.transmitter(pdu, heard),
+            Body::Signal(pdu) if radio => self.signal(&pdu, self.tag(&heard)),
+            Body::Receiver(pdu) if radio => self.receiver(pdu, heard),
             _ => self.stats.switched_off += 1,
         }
+    }
+
+    /// Dates a PDU by the clock of the simulator that sent it.
+    fn heard(&mut self, sender: SimulationAddress, timestamp: u32, at: Moment) -> Heard {
+        let before = self.clocks.hours_chosen_again();
+        let date = self.clocks.moment(sender.site, sender.application, timestamp, at.wall);
+        if self.version == RprVersion::V3 {
+            self.stats.hours_chosen_again += self.clocks.hours_chosen_again() - before;
+        }
+        Heard { timestamp, date, at }
+    }
+
+    /// The user-supplied tag of what a PDU said.
+    fn tag(&self, heard: &Heard) -> Bytes {
+        match self.version {
+            RprVersion::V2 => timestamp_tag(heard.timestamp),
+            RprVersion::V3 => {
+                UserTag { timestamp: heard.date, is_absolute: heard.timestamp & 1 == 1 }.to_bytes()
+            }
+        }
+    }
+
+    /// The DIS timestamp of values that came with this tag.
+    fn timestamp_of_tag(&self, tag: &[u8], at: Moment) -> u32 {
+        let given = match self.version {
+            RprVersion::V2 => tag_timestamp(tag),
+            RprVersion::V3 => UserTag::read(tag).map(|tag| timestamp_of(tag.timestamp, tag.is_absolute)),
+        };
+        given.unwrap_or_else(|| self.now_timestamp(at))
     }
 
     fn not_translated(&mut self, frame: &Frame<'_>, source: SocketAddr) {
@@ -595,18 +691,85 @@ impl Bridge {
         key
     }
 
+    /// The object class and the values of a DIS object in the federation; none if its RPR FOM has no class for it.
+    fn translated(&self, state: &DisState) -> Option<(ObjectClass, AttributeValues)> {
+        let legacy = &self.config.legacy;
+        match (self.version, state) {
+            (RprVersion::V2, DisState::Entity(pdu, _)) => {
+                let class = class_of(&pdu.entity_type.into());
+                Some((class, mapping::entity_attributes(pdu, legacy).encode(class)))
+            }
+            (RprVersion::V3, DisState::Entity(pdu, status)) => {
+                let class = v3::entity::class_of(&pdu.entity_type.into())?;
+                let name_of = |id| self.name_of_other(id);
+                let attributes = mapping::v3::entity_attributes(pdu, *status, class, legacy, &name_of);
+                Some((class, attributes.encode(class, self.config.variable_parameters)))
+            }
+            (RprVersion::V2, DisState::Transmitter(pdu)) => {
+                let values = mapping::transmitter_attributes(pdu, self.name_of(pdu.entity_id)).encode();
+                Some((ObjectClass::RadioTransmitter, values))
+            }
+            (RprVersion::V2, DisState::Receiver(pdu)) => {
+                let heard = DisKey::Transmitter(pdu.transmitter_entity_id, pdu.transmitter_radio_number);
+                let transmitter = if pdu.transmitter_entity_id.is_none() {
+                    RtiObjectId::default()
+                } else {
+                    self.name_of_key(&heard)
+                };
+                let host = self.name_of(pdu.entity_id);
+                let values = mapping::receiver_attributes(pdu, host, transmitter).encode();
+                Some((ObjectClass::RadioReceiver, values))
+            }
+            // Not translated yet.
+            (RprVersion::V3, DisState::Transmitter(_) | DisState::Receiver(_)) => None,
+        }
+    }
+
+    /// Counts an entity the federation cannot see, for want of a class; the first one of each kind is logged.
+    fn count_without_class(&mut self, state: &DisState) {
+        let DisState::Entity(pdu, _) = state else { return };
+        let kind = pdu.entity_type.kind;
+        let count = self.stats.without_class.entry(kind).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            warn!(kind, entity = %pdu.entity_id, "the {} has no object class for the entities of this kind: they \
+                are not in the federation (logged once for each kind)", self.version);
+        }
+    }
+
+    /// What a PDU says of a DIS object: it is registered, or its values that changed are sent.
+    fn dis_object(&mut self, dis: DisKey, state: DisState, heard: Heard) {
+        let (class, values) = match self.translated(&state) {
+            Some((class, values)) => (Some(class), values),
+            None => (None, AttributeValues::new()),
+        };
+        let known = self.dis_objects.get(&dis).map(|object| object.class);
+        if known.is_some_and(|known| known != class) {
+            // The entity changed type to another class: a new object of the right class.
+            self.delete_dis_object(dis, heard.at);
+        }
+        if self.dis_objects.contains_key(&dis) {
+            self.update_dis_object(dis, state, values, heard);
+        } else {
+            self.new_dis_object(dis, class, state, values, heard);
+        }
+    }
+
     /// Records a new DIS object and registers it.
     fn new_dis_object(
         &mut self,
         dis: DisKey,
-        class: ObjectClass,
+        class: Option<ObjectClass>,
+        state: DisState,
         values: AttributeValues,
-        tag: Bytes,
-        at: Moment,
+        heard: Heard,
     ) {
+        if class.is_none() {
+            self.count_without_class(&state);
+        }
         let key = self.allocate_key();
         let name = dis.object_name();
-        debug!(dis = ?dis, class = %class, name, "new DIS object");
+        debug!(dis = ?dis, class = ?class, name, "new DIS object");
         self.dis_by_key.insert(key, dis);
         self.dis_by_name.insert(name.clone(), dis);
         self.dis_objects.insert(
@@ -615,27 +778,30 @@ impl Bridge {
                 key,
                 class,
                 name,
-                last_heard: at.now,
+                state,
+                last_heard: heard,
                 sent: values,
                 registered: false,
                 refused: false,
                 object: None,
             },
         );
-        self.register(dis, tag);
+        self.register(dis, self.tag(&heard));
     }
 
-    /// Asks the federation to register a DIS object with every value it has, when the link is up.
+    /// Asks the federation to register a DIS object with every value it has, when the link is up and the object
+    /// has a class.
     fn register(&mut self, dis: DisKey, tag: Bytes) {
         if !self.hla_up {
             return;
         }
         let Some(object) = self.dis_objects.get_mut(&dis) else { return };
+        let Some(class) = object.class else { return };
         object.registered = true;
         self.stats.registered += 1;
         let command = HlaCommand::Register {
             key: object.key,
-            class: object.class,
+            class,
             name: object.name.clone(),
             values: object.sent.clone(),
             tag,
@@ -644,10 +810,12 @@ impl Bridge {
     }
 
     /// Sends the values of a known DIS object that changed.
-    fn update_dis_object(&mut self, dis: DisKey, values: AttributeValues, tag: Bytes, at: Moment) {
+    fn update_dis_object(&mut self, dis: DisKey, state: DisState, values: AttributeValues, heard: Heard) {
         let hla_up = self.hla_up;
+        let tag = self.tag(&heard);
         let Some(object) = self.dis_objects.get_mut(&dis) else { return };
-        object.last_heard = at.now;
+        object.state = state;
+        object.last_heard = heard;
         let changed: AttributeValues =
             values.into_iter().filter(|(name, value)| object.sent.get(name) != Some(value)).collect();
         object.sent.extend(changed.clone());
@@ -701,7 +869,7 @@ impl Bridge {
         self.send_federation_object(&handle, timestamp, at);
     }
 
-    fn entity_state(&mut self, pdu: &EntityState, tag: Bytes, at: Moment) {
+    fn entity_state(&mut self, pdu: EntityState, status: u8, heard: Heard) {
         let dis = DisKey::Entity(pdu.entity_id);
         if self.owned_by_federation(&dis) {
             return;
@@ -710,31 +878,20 @@ impl Bridge {
             if self.dis_objects.contains_key(&dis) {
                 debug!(entity = %pdu.entity_id, "DIS entity deactivated");
                 self.stats.deactivated += 1;
-                self.delete_dis_object(dis, at);
+                self.delete_dis_object(dis, heard.at);
             }
             return;
         }
-        let attributes = mapping::entity_attributes(pdu, &self.config.legacy);
-        let class = class_of(&pdu.entity_type.into());
-        let known_class = self.dis_objects.get(&dis).map(|object| object.class);
-        if known_class.is_some_and(|known| known != class) {
-            // The entity changed type to another class: a new object of the right class.
-            self.delete_dis_object(dis, at);
-        }
-        let values = attributes.encode(class);
-        if self.dis_objects.contains_key(&dis) {
-            self.update_dis_object(dis, values, tag, at);
-        } else {
-            self.new_dis_object(dis, class, values, tag, at);
-        }
+        self.dis_object(dis, DisState::Entity(Box::new(pdu), status), heard);
     }
 
-    fn entity_state_update(&mut self, pdu: &EntityStateUpdate, tag: Bytes, at: Moment) {
+    fn entity_state_update(&mut self, pdu: &EntityStateUpdate, heard: Heard) {
         let dis = DisKey::Entity(pdu.entity_id);
         if self.owned_by_federation(&dis) {
             return;
         }
-        let Some(object) = self.dis_objects.get(&dis) else {
+        let Some(DisState::Entity(state, status)) = self.dis_objects.get(&dis).map(|object| &object.state)
+        else {
             // Without the type, the entity cannot be registered: wait for its Entity State.
             self.stats.switched_off += 1;
             return;
@@ -742,14 +899,19 @@ impl Bridge {
         if pdu.appearance & crate::dis::appearance::DEACTIVATED != 0 {
             debug!(entity = %pdu.entity_id, "DIS entity deactivated");
             self.stats.deactivated += 1;
-            self.delete_dis_object(dis, at);
+            self.delete_dis_object(dis, heard.at);
             return;
         }
-        let class = object.class;
-        let (previous, _) = EntityAttributes::decode(&object.sent);
-        let attributes = mapping::entity_update_attributes(pdu, &previous, &self.config.legacy);
-        let values = attributes.encode(class);
-        self.update_dis_object(dis, values, tag, at);
+        let updated = EntityState {
+            velocity: pdu.velocity,
+            location: pdu.location,
+            orientation: pdu.orientation,
+            appearance: pdu.appearance,
+            variable_parameters: pdu.variable_parameters.clone(),
+            ..(**state).clone()
+        };
+        let status = *status;
+        self.dis_object(dis, DisState::Entity(Box::new(updated), status), heard);
     }
 
     /// The name of an entity in the federation: a DIS object's, a federation object's, or none.
@@ -757,35 +919,50 @@ impl Bridge {
         if id.is_none() {
             return RtiObjectId::default();
         }
+        self.name_of_key(&DisKey::Entity(id))
+    }
+
+    /// The name of an object in the federation: a DIS object's, a federation object's, or none.
+    fn name_of_key(&self, key: &DisKey) -> RtiObjectId {
+        self.known_name(key).map(RtiObjectId::new).unwrap_or_default()
+    }
+
+    /// The name of a DIS object that is in the federation, or of a federation object.
+    fn known_name(&self, key: &DisKey) -> Option<&str> {
+        if let Some(object) = self.dis_objects.get(key) {
+            return object.class.map(|_| object.name.as_str());
+        }
+        let handle = self.hla_by_dis.get(key)?;
+        self.hla_objects.get(handle).map(|object| object.name.as_str())
+    }
+
+    /// The name of an entity that another one mentions, in the RPR FOM 3.0. An entity the federation does not have
+    /// (not heard yet, perhaps) gets the name it would be registered under: no name would mean that there is none.
+    fn name_of_other(&self, id: EntityId) -> String {
+        if id.is_none() {
+            return String::new();
+        }
         let key = DisKey::Entity(id);
-        if let Some(object) = self.dis_objects.get(&key) {
-            return RtiObjectId::new(&object.name);
-        }
-        if let Some(object) = self.hla_by_dis.get(&key).and_then(|handle| self.hla_objects.get(handle)) {
-            return RtiObjectId::new(&object.name);
-        }
-        RtiObjectId::default()
+        self.known_name(&key).map_or_else(|| key.object_name(), str::to_owned)
     }
 
     /// The DIS identity of a named object of the federation (or of the gateway).
-    fn key_of_name(&self, name: &RtiObjectId) -> Option<DisKey> {
+    fn key_of_name(&self, name: &str) -> Option<DisKey> {
         if name.is_empty() {
             return None;
         }
-        if let Some(object) =
-            self.hla_by_name.get(name.as_str()).and_then(|handle| self.hla_objects.get(handle))
-        {
+        if let Some(object) = self.hla_by_name.get(name).and_then(|handle| self.hla_objects.get(handle)) {
             // An object in conflict (or brought from DIS by another gateway) does not speak for its DIS
             // identifier.
             return if object.conflict || object.from_gateway { None } else { object.dis };
         }
-        if let Some(key) = self.dis_by_name.get(name.as_str()) {
+        if let Some(key) = self.dis_by_name.get(name) {
             return Some(*key);
         }
-        DisKey::from_object_name(name.as_str())
+        DisKey::from_object_name(name)
     }
 
-    fn id_of(&self, name: &RtiObjectId) -> EntityId {
+    fn id_of(&self, name: &str) -> EntityId {
         self.key_of_name(name).map(|key| key.entity()).unwrap_or(EntityId::NONE)
     }
 
@@ -812,41 +989,17 @@ impl Bridge {
         self.send_interaction(InteractionClass::MunitionDetonation, interaction.encode(), tag);
     }
 
-    fn transmitter(&mut self, pdu: &Transmitter, tag: Bytes, at: Moment) {
+    fn transmitter(&mut self, pdu: Transmitter, heard: Heard) {
         let dis = DisKey::Transmitter(pdu.entity_id, pdu.radio_number);
-        if self.owned_by_federation(&dis) {
-            return;
-        }
-        let values = mapping::transmitter_attributes(pdu, self.name_of(pdu.entity_id)).encode();
-        if self.dis_objects.contains_key(&dis) {
-            self.update_dis_object(dis, values, tag, at);
-        } else {
-            self.new_dis_object(dis, ObjectClass::RadioTransmitter, values, tag, at);
+        if !self.owned_by_federation(&dis) {
+            self.dis_object(dis, DisState::Transmitter(Box::new(pdu)), heard);
         }
     }
 
-    fn receiver(&mut self, pdu: &Receiver, tag: Bytes, at: Moment) {
+    fn receiver(&mut self, pdu: Receiver, heard: Heard) {
         let dis = DisKey::Receiver(pdu.entity_id, pdu.radio_number);
-        if self.owned_by_federation(&dis) {
-            return;
-        }
-        let heard = DisKey::Transmitter(pdu.transmitter_entity_id, pdu.transmitter_radio_number);
-        let transmitter = if pdu.transmitter_entity_id.is_none() {
-            RtiObjectId::default()
-        } else if let Some(object) = self.dis_objects.get(&heard) {
-            RtiObjectId::new(&object.name)
-        } else if let Some(object) =
-            self.hla_by_dis.get(&heard).and_then(|handle| self.hla_objects.get(handle))
-        {
-            RtiObjectId::new(&object.name)
-        } else {
-            RtiObjectId::default()
-        };
-        let values = mapping::receiver_attributes(pdu, self.name_of(pdu.entity_id), transmitter).encode();
-        if self.dis_objects.contains_key(&dis) {
-            self.update_dis_object(dis, values, tag, at);
-        } else {
-            self.new_dis_object(dis, ObjectClass::RadioReceiver, values, tag, at);
+        if !self.owned_by_federation(&dis) {
+            self.dis_object(dis, DisState::Receiver(pdu), heard);
         }
     }
 
@@ -931,7 +1084,10 @@ impl Bridge {
         };
         let wanted = match kind {
             Kind::Entity => self.config.translate.entities,
-            Kind::Transmitter | Kind::Receiver => self.config.translate.radio,
+            // Those of the RPR FOM 3.0 are not translated yet.
+            Kind::Transmitter | Kind::Receiver => {
+                self.config.translate.radio && self.version == RprVersion::V2
+            }
         };
         if !wanted || !self.config.translate.hla_to_dis {
             return;
@@ -943,6 +1099,7 @@ impl Bridge {
             object.clone(),
             HlaObject {
                 kind,
+                class,
                 name,
                 values: AttributeValues::new(),
                 dis: None,
@@ -958,8 +1115,9 @@ impl Bridge {
 
     fn reflected(&mut self, handle: ObjectInstanceHandle, values: AttributeValues, tag: &[u8], at: Moment) {
         let relay = self.config.translate.relay_other_gateways;
+        let marked = self.version == RprVersion::V2 && is_gateway_tag(tag);
         let Some(object) = self.hla_objects.get_mut(&handle) else { return };
-        if is_gateway_tag(tag) && !relay {
+        if marked && !relay {
             // A gateway brought it from DIS (perhaps this very network): never sent back to DIS.
             if !object.from_gateway {
                 debug!(
@@ -971,15 +1129,16 @@ impl Bridge {
             }
             return;
         }
-        if values.contains_key(&crate::rpr::attr::SPATIAL) {
+        if values.contains_key(&attr::SPATIAL) {
             object.spatial_at = Some(at.now);
         }
         object.values.extend(values);
         let kind = object.kind;
         let dis = match kind {
             Kind::Entity => {
-                let (attributes, _) = EntityAttributes::decode(&object.values);
-                attributes.entity_identifier.map(|id| DisKey::Entity(id.into()))
+                let identifier = object.values.get(&attr::ENTITY_IDENTIFIER);
+                let identifier = identifier.and_then(|octets| from_bytes::<EntityIdentifier>(octets).ok());
+                identifier.map(|id| DisKey::Entity(id.into()))
             }
             Kind::Transmitter => {
                 let (attributes, _) = TransmitterAttributes::decode(&object.values);
@@ -1026,7 +1185,7 @@ impl Bridge {
         } else {
             object.conflict = false;
             self.hla_by_dis.insert(dis, handle.clone());
-            let timestamp = tag_timestamp(tag).unwrap_or_else(|| self.now_timestamp(at));
+            let timestamp = self.timestamp_of_tag(tag, at);
             self.send_federation_object(&handle, timestamp, at);
         }
         if let Some(previous) = released {
@@ -1052,18 +1211,30 @@ impl Bridge {
         }
     }
 
-    /// The PDU of a federation object at `at`: its position extrapolated from the last `Spatial` it
-    /// reported.
-    fn federation_pdu(&self, object: &HlaObject, at: Moment, leaving: bool) -> Option<Body> {
-        match object.kind {
+    /// The PDU of a federation object at `at` and its status: its position extrapolated from the last `Spatial`
+    /// it reported.
+    fn federation_pdu(&self, object: &HlaObject, at: Moment, leaving: bool) -> Option<(Body, u8)> {
+        let elapsed = object.spatial_at.map(|since| at.now.saturating_duration_since(since));
+        let body = match object.kind {
+            Kind::Entity if self.version == RprVersion::V3 => {
+                let (mut attributes, issues) = v3::entity::EntityAttributes::decode(&object.values);
+                if !issues.is_empty() {
+                    debug!(name = object.name, ?issues, "unreadable attribute values");
+                }
+                if let (Some(spatial), Some(elapsed)) = (&mut attributes.spatial, elapsed) {
+                    *spatial = extrapolated_variant(spatial, elapsed);
+                }
+                let id_of = |name: &str| self.id_of(name);
+                let (state, status) = mapping::v3::entity_state(&attributes, object.class, leaving, &id_of)?;
+                return Some((Body::EntityState(state), status));
+            }
             Kind::Entity => {
                 let (mut attributes, issues) = EntityAttributes::decode(&object.values);
                 if !issues.is_empty() {
                     debug!(name = object.name, ?issues, "unreadable attribute values");
                 }
-                if let (Some(spatial), Some(since)) = (attributes.spatial, object.spatial_at) {
-                    attributes.spatial =
-                        Some(extrapolated(&spatial, at.now.saturating_duration_since(since)));
+                if let (Some(spatial), Some(elapsed)) = (&mut attributes.spatial, elapsed) {
+                    *spatial = extrapolated(spatial, elapsed, extrapolate);
                 }
                 mapping::entity_state(&attributes, leaving).map(Body::EntityState)
             }
@@ -1079,14 +1250,15 @@ impl Bridge {
                 if leaving {
                     attributes.status = Some(0);
                 }
-                let heard = attributes.transmitter.as_ref().and_then(|name| self.key_of_name(name));
+                let heard = attributes.transmitter.as_ref().and_then(|name| self.key_of_name(name.as_str()));
                 let heard = match heard {
                     Some(DisKey::Transmitter(entity, radio)) => (entity, radio),
                     _ => (EntityId::NONE, 0),
                 };
                 mapping::receiver_pdu(&attributes, heard).map(Body::Receiver)
             }
-        }
+        };
+        body.map(|body| (body, 0))
     }
 
     /// Sends a federation object to DIS; whether a PDU went.
@@ -1095,8 +1267,8 @@ impl Bridge {
         if object.conflict || object.from_gateway || object.dis.is_none() {
             return false;
         }
-        let Some(body) = self.federation_pdu(object, at, false) else { return false };
-        self.send_pdu(&body, timestamp, at);
+        let Some((body, status)) = self.federation_pdu(object, at, false) else { return false };
+        self.send_pdu(&body, status, timestamp, at);
         if let Some(object) = self.hla_objects.get_mut(handle) {
             object.sent_at = Some(at.now);
         }
@@ -1109,9 +1281,9 @@ impl Bridge {
         if object.sent_at.is_none() || object.conflict || object.from_gateway {
             return;
         }
-        if let Some(body) = self.federation_pdu(object, at, true) {
+        if let Some((body, status)) = self.federation_pdu(object, at, true) {
             let timestamp = self.now_timestamp(at);
-            self.send_pdu(&body, timestamp, at);
+            self.send_pdu(&body, status, timestamp, at);
         }
     }
 
@@ -1119,6 +1291,8 @@ impl Bridge {
         self.stats.interactions_in += 1;
         let translate = &self.config.translate;
         let wanted = translate.hla_to_dis
+            // Those of the RPR FOM 3.0 are not translated yet.
+            && self.version == RprVersion::V2
             && match class {
                 InteractionClass::WeaponFire
                 | InteractionClass::ExpendableFire
@@ -1163,7 +1337,7 @@ impl Bridge {
                     self.stats.owned_by_federation += 1;
                     return;
                 }
-                Body::Fire(mapping::fire_pdu(&fire, &|name| self.id_of(name)))
+                Body::Fire(mapping::fire_pdu(&fire, &|name| self.id_of(name.as_str())))
             }
             InteractionClass::MunitionDetonation => {
                 let (detonation, issues) = MunitionDetonation::decode(values);
@@ -1172,7 +1346,7 @@ impl Bridge {
                     self.stats.owned_by_federation += 1;
                     return;
                 }
-                Body::Detonation(mapping::detonation_pdu(&detonation, &|name| self.id_of(name)))
+                Body::Detonation(mapping::detonation_pdu(&detonation, &|name| self.id_of(name.as_str())))
             }
             _ => {
                 let Some((signal, issues)) = RadioSignal::decode(class, values) else { return };
@@ -1191,7 +1365,7 @@ impl Bridge {
                 }
             }
         };
-        self.send_pdu(&body, timestamp, at);
+        self.send_pdu(&body, 0, timestamp, at);
     }
 
     /// The DIS transmitter of a federation signal, `None` when unknown or when it is a DIS transmitter
@@ -1209,9 +1383,9 @@ impl Bridge {
                 }
             }
             RadioSignal::RawBinary(binary) | RadioSignal::ApplicationSpecific(binary, _) => {
-                self.key_of_name(&binary.transmitter)?
+                self.key_of_name(binary.transmitter.as_str())?
             }
-            RadioSignal::DatabaseIndex(index) => self.key_of_name(&index.transmitter)?,
+            RadioSignal::DatabaseIndex(index) => self.key_of_name(index.transmitter.as_str())?,
         };
         if self.dis_objects.contains_key(&key) {
             self.stats.owned_by_federation += 1;
@@ -1234,7 +1408,10 @@ impl Bridge {
             .collect();
         if !values.is_empty() && self.hla_up {
             self.stats.updates += 1;
-            let tag = timestamp_tag(timestamp_at(at.wall, self.config.absolute_timestamps));
+            let tag = match self.version {
+                RprVersion::V2 => timestamp_tag(self.now_timestamp(at)),
+                RprVersion::V3 => self.tag(&object.last_heard),
+            };
             self.outputs.push(Output::Hla(HlaCommand::Update { key: object.key, values, tag }));
         }
     }
@@ -1249,7 +1426,7 @@ impl Bridge {
             .filter(|(key, object)| {
                 let timeout =
                     if key.is_radio() { self.config.radio_timeout } else { self.config.entity_timeout };
-                at.now.saturating_duration_since(object.last_heard) > timeout
+                at.now.saturating_duration_since(object.last_heard.at.now) > timeout
             })
             .map(|(key, _)| *key)
             .collect();
@@ -1285,7 +1462,7 @@ impl Bridge {
         timestamp_at(at.wall, self.config.absolute_timestamps)
     }
 
-    fn send_pdu(&mut self, body: &Body, timestamp: u32, at: Moment) {
+    fn send_pdu(&mut self, body: &Body, status: u8, timestamp: u32, at: Moment) {
         let header = PduHeader {
             version: self.config.output_version,
             exercise: self.config.exercise,
@@ -1293,7 +1470,7 @@ impl Bridge {
             family: body.family(),
             timestamp,
             length: 0,
-            status: 0,
+            status,
         };
         match pdu::encode(&header, body) {
             Ok(octets) => {
@@ -1309,8 +1486,27 @@ impl Bridge {
     }
 }
 
+/// The simulation that sent a PDU, whose clock its timestamp is.
+fn sender(body: &Body) -> SimulationAddress {
+    let of_event = |firing: EntityId, event: EntityId| if firing.is_none() { event } else { firing };
+    let id = match body {
+        Body::EntityState(pdu) => pdu.entity_id,
+        Body::EntityStateUpdate(pdu) => pdu.entity_id,
+        Body::Fire(pdu) => of_event(pdu.firing, pdu.event),
+        Body::Detonation(pdu) => of_event(pdu.firing, pdu.event),
+        Body::Transmitter(pdu) => pdu.entity_id,
+        Body::Signal(pdu) => pdu.entity_id,
+        Body::Receiver(pdu) => pdu.entity_id,
+    };
+    id.address
+}
+
 /// `Spatial` extrapolated by its dead reckoning algorithm.
-fn extrapolated(spatial: &Spatial, elapsed: Duration) -> Spatial {
+fn extrapolated(
+    spatial: &Spatial,
+    elapsed: Duration,
+    extrapolate: fn(&KinematicState, DeadReckoning, f64) -> KinematicState,
+) -> Spatial {
     let algorithm = DeadReckoning::from_number(spatial.algorithm);
     if !algorithm.moves() || spatial.is_frozen {
         return *spatial;
@@ -1339,4 +1535,12 @@ fn extrapolated(spatial: &Spatial, elapsed: Duration) -> Spatial {
         velocity: narrow(later.velocity),
         ..*spatial
     }
+}
+
+/// The same in the RPR FOM 3.0. The other parameters describe the orientation it was given with: they are left out
+/// when it turned.
+fn extrapolated_variant(spatial: &SpatialVariant, elapsed: Duration) -> SpatialVariant {
+    let motion = extrapolated(&spatial.motion, elapsed, extrapolate_in_body_axes);
+    let turned = motion.orientation != spatial.motion.orientation;
+    SpatialVariant { motion, other: if turned { OtherParameters::None } else { spatial.other } }
 }

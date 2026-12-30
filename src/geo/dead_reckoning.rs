@@ -5,10 +5,10 @@
 //! acceleration, in world (W) or body (B) axes. A gateway needs them to re-send the state of an entity
 //! that has not reported for a while without sending it back in time.
 //!
-//! Approximation: the body-axis algorithms (6 to 9) are computed as their world-axis counterparts, with
-//! the body acceleration turned into world axes by the starting orientation. For the few seconds between
-//! two reports of an entity this differs from the exact body-axis integration only for an entity that
-//! turns and accelerates at once.
+//! The body-axis algorithms (6 to 9) are calculated in two ways. [`extrapolate`], for the RPR FOM 2.0, takes the
+//! velocity in world axes, and turns the acceleration into world axes by the starting orientation.
+//! [`extrapolate_in_body_axes`], for the RPR FOM 3.0, takes both in the axes of the body, as its modules say, and
+//! follows these axes while they turn.
 
 use super::orientation::EulerAngles;
 use super::vector::{Matrix3, Vector3};
@@ -155,6 +155,64 @@ pub fn extrapolate(state: &KinematicState, algorithm: DeadReckoning, seconds: f6
         state.orientation
     };
     KinematicState { position, orientation, velocity, ..*state }
+}
+
+/// The state `seconds` after `state`, as [`extrapolate`], but for the body algorithms (6 to 9): their velocity and
+/// their acceleration are in the axes of the body, which turn with it.
+///
+/// The displacement is that of a body whose velocity, seen from itself, is `v + a t`: with `w` its angular
+/// velocity, the integrals of `R(t) v` and `t R(t) a`, where `R(t)` is the rotation by `w t`, from the axes it has
+/// after `t` to those it had.
+pub fn extrapolate_in_body_axes(
+    state: &KinematicState,
+    algorithm: DeadReckoning,
+    seconds: f64,
+) -> KinematicState {
+    if !algorithm.body_axes() || !seconds.is_finite() || seconds <= 0.0 {
+        return extrapolate(state, algorithm, seconds);
+    }
+    let omega = if algorithm.rotates() { state.angular_velocity } else { Vector3::ZERO };
+    let acceleration = if algorithm.accelerates() { state.acceleration } else { Vector3::ZERO };
+    let t = seconds;
+    let angle = omega.norm() * t;
+    // R(t) = 1 + (sin wt / w) [w] + ((1 - cos wt) / w^2) [w]^2, integrated; below a hundredth of a radian, where the
+    // differences lose their digits, the beginning of the series.
+    let (v1, v2, a1, a2) = if angle < 1e-2 {
+        let square = angle * angle;
+        (
+            t * t / 2.0 * (1.0 - square / 12.0),
+            t * t * t / 6.0 * (1.0 - square / 20.0),
+            t * t * t / 3.0 * (1.0 - square / 10.0),
+            t * t * t * t / 8.0 * (1.0 - square / 18.0),
+        )
+    } else {
+        let rate = angle / t;
+        let (sin, cos) = angle.sin_cos();
+        let (square, cube) = (rate * rate, rate * rate * rate);
+        (
+            (1.0 - cos) / square,
+            (angle - sin) / cube,
+            (sin - angle * cos) / cube,
+            (angle * angle / 2.0 - cos - angle * sin + 1.0) / (square * square),
+        )
+    };
+    let along = |vector: Vector3, straight: f64, once: f64, twice: f64| {
+        let turned = omega.cross(vector);
+        vector * straight + turned * once + omega.cross(turned) * twice
+    };
+    let displacement = along(state.velocity, t, v1, v2) + along(acceleration, t * t / 2.0, a1, a2);
+    let to_body = state.orientation.to_matrix();
+    let orientation = if algorithm.rotates() {
+        EulerAngles::from_matrix(rotation_over(omega, t).mul_matrix(to_body))
+    } else {
+        state.orientation
+    };
+    KinematicState {
+        position: state.position + to_body.transpose().mul_vector(displacement),
+        orientation,
+        velocity: state.velocity + acceleration * t,
+        ..*state
+    }
 }
 
 #[cfg(test)]

@@ -71,6 +71,7 @@ pub fn timestamp_of(moment: i64, absolute: bool) -> u32 {
 #[derive(Debug, Default)]
 pub struct SimulatorClocks {
     simulators: BTreeMap<(u16, u16), Clock>,
+    hours_chosen_again: u64,
 }
 
 /// What is known of the clock of a simulator.
@@ -91,10 +92,15 @@ impl SimulatorClocks {
         let absolute = timestamp & 1 == 1;
         let simulator = (site, application);
         let known = self.simulators.get(&simulator).filter(|clock| clock.absolute == absolute);
-        let moment = known
-            .map(|clock| moment_near(timestamp, now.saturating_add(clock.ahead)))
-            .filter(|moment| moment.saturating_sub(now).saturating_abs() <= FARTHEST)
-            .unwrap_or_else(|| moment_near(timestamp, now));
+        let kept = known.map(|clock| moment_near(timestamp, now.saturating_add(clock.ahead)));
+        let moment = match kept {
+            Some(moment) if moment.saturating_sub(now).saturating_abs() <= FARTHEST => moment,
+            Some(_) => {
+                self.hours_chosen_again += 1;
+                moment_near(timestamp, now)
+            }
+            None => moment_near(timestamp, now),
+        };
         if self.simulators.len() >= MAX_SIMULATORS && !self.simulators.contains_key(&simulator) {
             let oldest =
                 self.simulators.iter().min_by_key(|(_, clock)| clock.heard).map(|(oldest, _)| *oldest);
@@ -102,6 +108,11 @@ impl SimulatorClocks {
         }
         self.simulators.insert(simulator, Clock { ahead: moment.saturating_sub(now), absolute, heard: now });
         moment
+    }
+
+    /// How many times a simulator was too far from the clock of the gateway, and given the nearest hour again.
+    pub fn hours_chosen_again(&self) -> u64 {
+        self.hours_chosen_again
     }
 
     /// How many simulators are remembered.

@@ -13,6 +13,7 @@ use microrti_dis_gateway::dis::frame::{SplitOptions, split};
 use microrti_dis_gateway::dis::mapping;
 use microrti_dis_gateway::dis::pdu::{self, Body, Fire, Pdu};
 use microrti_dis_gateway::dis::wire::{EntityId, MunitionDescriptor, Vec3f32, Vec3f64};
+use microrti_dis_gateway::rpr::RprVersion::V2;
 use microrti_dis_gateway::rpr::datatypes::{
     EntityIdentifier, EntityTypeStruct, MarkingStruct, Spatial, Vector32, WorldLocation,
 };
@@ -35,7 +36,7 @@ fn bridge() -> Bridge {
 
 fn bridge_with(config: BridgeConfig) -> Bridge {
     let mut bridge = Bridge::new(config);
-    bridge.hla_connected(start());
+    bridge.hla_connected(V2, start());
     bridge
 }
 
@@ -330,7 +331,7 @@ fn losing_the_federation_deactivates_its_entities_and_registers_dis_entities_aga
     moved.location.z += 5.0;
     bridge.on_datagram(&encode(&Body::EntityState(moved), 7, 1), source(), at.after(Duration::from_secs(1)));
     assert!(commands(&bridge.drain()).is_empty());
-    bridge.hla_connected(at.after(Duration::from_secs(2)));
+    bridge.hla_connected(V2, at.after(Duration::from_secs(2)));
     let again = commands(&bridge.drain());
     let [HlaCommand::Register { name, values, .. }] = &again[..] else { panic!("{again:?}") };
     assert_eq!(name, "dis.1.2.3");
@@ -508,7 +509,7 @@ fn events_of_a_lost_session_are_ignored_and_late_registrations_too() {
     bridge.on_hla(HlaEvent::Registered { key, object: handle(6), name: "HLAobject-6".into() }, at);
     assert!(bridge.drain().is_empty());
     assert_eq!(bridge.object_counts(), (1, 0));
-    bridge.hla_connected(at);
+    bridge.hla_connected(V2, at);
     let again = commands(&bridge.drain());
     let [HlaCommand::Register { name, .. }] = &again[..] else { panic!("{again:?}") };
     assert_eq!(name, "dis.1.2.3", "the name of the lost session is not kept");

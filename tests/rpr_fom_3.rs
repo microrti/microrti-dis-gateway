@@ -20,6 +20,7 @@ use microrti_dis_gateway::rpr::v3::datatypes::{
     AntennaPattern, AudioData, BasicHaveQuick, CcttSincgars, EventIdentifier, HighFidelityHaveQuick,
     ModulationSystem, ModulationType, NetId, OtherParameters, RadioType, ScaledQuaternion, SpatialVariant,
 };
+use microrti_dis_gateway::rpr::v3::parameters::VariableParameters;
 use microrti_dis_gateway::rpr::{InteractionClass, ObjectClass};
 
 use crate::reference::Numbers;
@@ -262,8 +263,9 @@ fn every_datatype_has_the_octets_of_the_vectors() {
     check.value("status.receiver", "ReceiverReceiverStateEnum16", HLAunsignedInteger16BE(2));
     check.value("u32", "UnsignedInteger32", HLAunsignedInteger32BE(305_419_896));
 
-    // Written with the articulated parts: an empty array until then.
-    check.value("variable_parameters.none", "VariableParameterVariantStructArray", Vec::<HLAoctet>::new());
+    // `parameters_3` checks the others.
+    let none = VariableParameters::default();
+    check.value("variable_parameters.none", "VariableParameterVariantStructArray", none);
 
     let left: Vec<&str> = check.left.keys().copied().collect();
     // The tags are checked with the dates (`rpr_time.rs`).

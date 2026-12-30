@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dis::legacy::SenderProfile;
 use crate::net::{Endpoint, NetMode};
+use crate::rpr::v3::parameters::Layout;
 
 /// The whole configuration.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -107,6 +108,9 @@ pub struct HlaConfig {
     pub fom_modules: Vec<String>,
     /// Whether to create the federation execution with `fom_modules` when it does not exist.
     pub create_federation: bool,
+    /// RPR FOM 3.0: where the elements of `VariableParametersArray` (articulated parts...) have their length,
+    /// `literal` or `aligned` (see [`parameters`](crate::rpr::v3::parameters)). Both are read.
+    pub variable_parameters: Layout,
     /// The password of the RTI (better given by the environment variable `MICRORTI_PASSWORD`).
     pub password: Option<String>,
     /// PEM file with the certificates the RTI certificate must chain to (`tls://`, `wss://`).
@@ -132,6 +136,7 @@ impl Default for HlaConfig {
             federate_type: "microrti-dis-gateway".to_owned(),
             fom_modules: Vec::new(),
             create_federation: true,
+            variable_parameters: Layout::Literal,
             password: None,
             tls_trust_anchors: None,
             settings: Vec::new(),

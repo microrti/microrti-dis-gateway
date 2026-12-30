@@ -62,7 +62,7 @@ pub mod attr {
     pub const RECEIVER_ATTACHED_INDICATOR: AttributeName = attribute(RadioReceiver, "RadioAttachedIndicator");
 }
 
-/// The attributes the gateway uses, but for those that carry the DIS appearance and capabilities.
+/// The attributes the gateway uses, but for those of [`appearance`](super::appearance).
 pub(crate) const ATTRIBUTES: &[AttributeName] = &[
     common::ENTITY_TYPE,
     common::ENTITY_IDENTIFIER,

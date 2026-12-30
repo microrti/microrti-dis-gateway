@@ -39,6 +39,10 @@ fom_modules = []
 # Create the federation execution with these modules when it does not exist (and destroy it on exit
 # when nobody else is joined).
 create_federation = true
+# RPR FOM 3.0 (not accepted yet): how articulated parts, attached parts and associations are written, on
+# which the standard contradicts itself. "literal": their length right after their type; "aligned": on a
+# multiple of 4 octets. Both are read.
+variable_parameters = "literal"
 # The password of an RTI that requires one (better: the environment variable MICRORTI_PASSWORD).
 # password = "..."
 # tls:// and wss://: PEM file with the certificates the RTI certificate must chain to.

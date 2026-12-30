@@ -22,8 +22,12 @@ use microrti_dis_gateway::rpr::datatypes::{
     BeamAntenna, EntityIdentifier, EntityTypeStruct, MarkingStruct, Vector32, WorldLocation,
 };
 use microrti_dis_gateway::rpr::names::attributes_of;
+use microrti_dis_gateway::rpr::v3::appearance::{self, States};
 use microrti_dis_gateway::rpr::v3::datatypes as v3;
-use microrti_dis_gateway::rpr::{EntityAttributes, InteractionClass, ObjectClass, RprVersion, attr};
+use microrti_dis_gateway::rpr::v3::parameters::VariableParameters;
+use microrti_dis_gateway::rpr::{
+    AttributeName, EntityAttributes, InteractionClass, ObjectClass, RprVersion, attr,
+};
 use microrti_encoding::Encode;
 
 use microrti_client::embedded::{EmbeddedRti, RtiConfig};
@@ -485,16 +489,28 @@ fn the_rpr_fom_3_datatypes_have_the_layouts_the_gateway_encodes() {
             assert!(with_vectors.contains(datatype), "{datatype}, of {place}.{name}, has no vector");
         }
     };
-    let mut checked = 0;
+    let (mut checked, mut states) = (0, 0);
     for class in ObjectClass::all(RprVersion::V3) {
         let place = class.short_name();
         assert!(types.classes.contains(&class.name()), "no object class {}", class.name());
+        // The attributes that carry the DIS appearance: one octet each.
+        let appearance: BTreeSet<AttributeName> = (0..=5)
+            .flat_map(|domain| appearance::split(*class, domain, States::default()).into_keys())
+            .collect();
         for attribute in attributes_of(RprVersion::V3, *class).iter().filter(|a| a.class == *class) {
             let datatype = types.attributes.get(&(place.to_owned(), attribute.name.to_owned()));
-            known(datatype.unwrap_or_else(|| panic!("no attribute {attribute}")), attribute.name, place);
-            checked += 1;
+            let datatype = datatype.unwrap_or_else(|| panic!("no attribute {attribute}"));
+            if appearance.contains(attribute) {
+                let layout = types.layout(datatype);
+                assert!(layout == [U8] || layout == [U8_3], "{attribute}: {datatype}");
+                states += 1;
+            } else {
+                known(datatype, attribute.name, place);
+                checked += 1;
+            }
         }
     }
+    assert_eq!(states, 239, "attributes of the appearance and of the capabilities");
     for class in InteractionClass::all(RprVersion::V3) {
         let name = class.name(RprVersion::V3);
         assert!(types.classes.contains(name), "no interaction class {name}");
@@ -523,7 +539,7 @@ fn the_rpr_fom_3_datatypes_have_the_layouts_the_gateway_encodes() {
     let quick = [net.clone(), list(&[U8_3, "HLAinteger32BE"]), repeat(U32, 6)].concat();
     for (datatype, layout) in [
         ("EntityTypeStruct", entity_type.clone()),
-        ("RadioTypeStruct", entity_type),
+        ("RadioTypeStruct", entity_type.clone()),
         ("EntityIdentifierStruct", repeat(U16, 3)),
         ("MarkingStruct", [list(&[U8_3]), repeat(U8, 11)].concat()),
         ("RelativePositionStruct", vector.clone()),
@@ -565,6 +581,17 @@ fn the_rpr_fom_3_datatypes_have_the_layouts_the_gateway_encodes() {
             vec![(1, vec![]), (2, basic.clone()), (3, basic.clone()), (4, basic), (6, sincgars)],
         ),
         ("AntennaPatternVariantStruct", U16, vec![(0, vec![]), (1, beam)]),
+        (
+            "VariableParameterVariantStruct",
+            U8_3,
+            vec![
+                (0, list(&[U8_3, U16, U32, U8_3, F32])),
+                (1, [list(&[U8_3, U16, U32]), entity_type.clone()].concat()),
+                (2, list(&[U8_3, U8_3, NAME_3, U16, U16])),
+                (3, [list(&[U8_3]), entity_type.clone()].concat()),
+                (4, list(&[U8_3, U8_3, U8_3, NAME_3, U16, U8_3, U8_3, U16])),
+            ],
+        ),
     ] {
         let (actual, alternatives) = types.alternatives(datatype);
         assert_eq!(actual, [discriminant], "{datatype}");
@@ -605,6 +632,7 @@ fn the_rpr_fom_3_datatypes_have_the_layouts_the_gateway_encodes() {
         ("AntennaPatternVariantStruct", boundary::<v3::AntennaPattern>()),
         ("BeamAntennaStruct", boundary::<BeamAntenna>()),
         ("AudioDataTypeStruct", boundary::<v3::AudioData>()),
+        ("VariableParameterVariantStructArray", boundary::<VariableParameters>()),
     ] {
         assert_eq!(value, types.boundary(datatype), "octet boundary value of {datatype}");
     }
