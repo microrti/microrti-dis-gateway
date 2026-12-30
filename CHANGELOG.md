@@ -7,6 +7,31 @@ versions of MicroRTI, whose published crates it uses (`microrti-client` and `mic
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-30
+
+### Fixed
+
+- The gateway kept a federation waiting for ever at its synchronization points and at its saves, because it
+  answered neither. It now achieves every synchronization point as soon as it is announced, those pending
+  when it joins or joins again included. It declines federation saves and restorations, since it keeps no
+  state to go back to: they fail at once, instead of never ending. **A federation with the gateway in it
+  cannot be saved**: stop the gateway first.
+- What DIS sent during a federation save was lost, with a warning for the first ten services refused. It now
+  waits, and reaches the federation when the save is over.
+- A gateway started during a save or a restoration stopped with an error, because nobody can join meanwhile.
+  It now waits for the end.
+- After a restoration, whose failure leaves the state of the federates undefined, the gateway leaves the
+  federation and joins it again, registering every live DIS object.
+
+### Added
+
+- The line of statistics also counts the synchronization points achieved, the saves and restorations declined,
+  the joins and commands kept back meanwhile, the interactions dropped and the services that failed. For code
+  that uses the crate as a library: `hla::FederateCounters`, given to `app::Gateway::start_counting` or
+  `hla::Federate::start_counting`, reads them at any time.
+- The README names two more limits: entity types without a class of their own, and the Fire and Detonation PDUs
+  of DIS 7 about something other than a munition.
+
 ## [0.2.0] - 2026-12-30
 
 ### Changed
