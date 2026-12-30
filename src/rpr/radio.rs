@@ -316,7 +316,11 @@ impl RadioSignal {
                 tdl_type: r.u16("TacticalDataLinkType"),
                 tdl_message_count: r.u16("TDLMessageCount"),
             }),
-            InteractionClass::WeaponFire | InteractionClass::MunitionDetonation => return None,
+            InteractionClass::WeaponFire
+            | InteractionClass::ExpendableFire
+            | InteractionClass::MunitionDetonation
+            | InteractionClass::ExpendableBurst
+            | InteractionClass::Explosion => return None,
         };
         Some((signal, r.issues))
     }
@@ -326,6 +330,7 @@ impl RadioSignal {
 mod tests {
     use super::*;
     use crate::rpr::datatypes::BeamAntenna;
+    use crate::rpr::names::RprVersion;
 
     #[test]
     fn transmitter_attributes_round_trip() {
@@ -392,7 +397,7 @@ mod tests {
         for signal in signals {
             let values = signal.encode();
             let mut names: Vec<&str> = values.keys().copied().collect();
-            let mut expected = signal.class().parameters().to_vec();
+            let mut expected = signal.class().parameters(RprVersion::V2).to_vec();
             names.sort_unstable();
             expected.sort_unstable();
             assert_eq!(names, expected, "{}", signal.class());

@@ -40,7 +40,9 @@ pub use counters::{FederateCounters, FederateStats};
 
 use crate::bridge::{HlaCommand, HlaEvent, ObjectKey};
 use crate::rpr::names::{RPR_FOM_3_ATTRIBUTE, RPR_FOM_3_INTERACTION, attributes_of};
-use crate::rpr::{AttributeName, AttributeValues, InteractionClass, ObjectClass, ParameterValues, attr};
+use crate::rpr::{
+    AttributeName, AttributeValues, InteractionClass, ObjectClass, ParameterValues, RprVersion, attr,
+};
 
 /// What the federate tells the gateway's loop.
 #[derive(Clone, Debug, PartialEq)]
@@ -71,15 +73,15 @@ pub struct HandleTable {
 }
 
 impl HandleTable {
-    /// Asks the RTI for every handle. What the FOM lacks is listed in `missing`.
-    pub fn resolve(rti: &RtiAmbassador) -> Self {
+    /// Asks the RTI for every handle of a version of the RPR FOM. What the FOM lacks is listed in `missing`.
+    pub fn resolve(rti: &RtiAmbassador, version: RprVersion) -> Self {
         let mut table = HandleTable::default();
-        for class in ObjectClass::ALL {
+        for &class in ObjectClass::all(version) {
             let Ok(handle) = rti.get_object_class_handle(&class.name()) else {
                 table.missing.push(class.name());
                 continue;
             };
-            for attribute in attributes_of(class) {
+            for attribute in attributes_of(version, class) {
                 match rti.get_attribute_handle(&handle, attribute.name) {
                     Ok(attribute_handle) => {
                         table.attribute_of_handle.insert((class, attribute_handle.clone()), attribute);
@@ -94,18 +96,19 @@ impl HandleTable {
             table.class_of_handle.insert(handle.clone(), class);
             table.classes.insert(class, handle);
         }
-        for class in InteractionClass::ALL {
-            let Ok(handle) = rti.get_interaction_class_handle(class.name()) else {
-                table.missing.push(class.name().to_owned());
+        for &class in InteractionClass::all(version) {
+            let name = class.name(version);
+            let Ok(handle) = rti.get_interaction_class_handle(name) else {
+                table.missing.push(name.to_owned());
                 continue;
             };
-            for parameter in class.parameters() {
+            for &parameter in class.parameters(version) {
                 match rti.get_parameter_handle(&handle, parameter) {
                     Ok(parameter_handle) => {
                         table.parameter_of_handle.insert((class, parameter_handle.clone()), parameter);
                         table.parameters.insert((class, parameter), parameter_handle);
                     }
-                    Err(_) => table.missing.push(format!("{}.{parameter}", class.name())),
+                    Err(_) => table.missing.push(format!("{name}.{parameter}")),
                 }
             }
             table.interaction_of_handle.insert(handle.clone(), class);
@@ -700,7 +703,8 @@ impl Federate {
             })?;
         let _ = shared.own.set(joined.federate_handle);
         refuse_rpr_fom_3(rti, &options.federation)?;
-        let table = HandleTable::resolve(rti);
+        let version = RprVersion::V2;
+        let table = HandleTable::resolve(rti, version);
         table.check_essentials()?;
         if !table.missing.is_empty() {
             warn!(missing = ?table.missing, "the FOM lacks parts of the RPR FOM 2.0: they are not translated");
@@ -709,7 +713,7 @@ impl Federate {
         // is made, on the callback thread, and the callbacks need the table.
         let _ = shared.table.set(table);
         let Some(table) = shared.table.get() else { bail!("the handle table is not set") };
-        for class in ObjectClass::ALL {
+        for &class in ObjectClass::all(version) {
             let Some(handle) = table.class(class) else { continue };
             let attributes = table.attributes_of_class(class);
             if attributes.is_empty() || class == ObjectClass::EmbeddedSystem {
@@ -720,12 +724,12 @@ impl Federate {
             Self::when_allowed(shared, || rti.subscribe_object_class_attributes(handle, &attributes))
                 .with_context(|| format!("cannot subscribe to {}", class.name()))?;
         }
-        for class in InteractionClass::ALL {
+        for &class in InteractionClass::all(version) {
             let Some(handle) = table.interaction(class) else { continue };
             Self::when_allowed(shared, || rti.publish_interaction_class(handle))
-                .with_context(|| format!("cannot publish {}", class.name()))?;
+                .with_context(|| format!("cannot publish {}", class.name(version)))?;
             Self::when_allowed(shared, || rti.subscribe_interaction_class(handle))
-                .with_context(|| format!("cannot subscribe to {}", class.name()))?;
+                .with_context(|| format!("cannot subscribe to {}", class.name(version)))?;
         }
         Ok(())
     }

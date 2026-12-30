@@ -32,6 +32,7 @@ use microrti_dis_gateway::dis::wire::{
     ArticulatedPart, AttachedPart, EntityId, EntityType, MunitionDescriptor, Orientation, VariableParameter,
     Vec3f32, Vec3f64,
 };
+use microrti_dis_gateway::rpr::RprVersion::V2;
 use microrti_dis_gateway::rpr::names::attributes_of;
 use microrti_dis_gateway::rpr::{
     AttributeName, AttributeValues, InteractionClass, ObjectClass, ParameterValues,
@@ -53,15 +54,15 @@ fn octets(hex: &str) -> Vec<u8> {
 }
 
 fn object_class(name: &str) -> ObjectClass {
-    ObjectClass::ALL.into_iter().find(|class| class.short_name() == name).expect(name)
+    *ObjectClass::all(V2).iter().find(|class| class.short_name() == name).expect(name)
 }
 
 fn interaction_class(name: &str) -> InteractionClass {
-    InteractionClass::ALL.into_iter().find(|class| class.name().ends_with(&format!(".{name}"))).expect(name)
+    *InteractionClass::all(V2).iter().find(|class| class.short_name() == name).expect(name)
 }
 
 fn attribute(class: ObjectClass, name: &str) -> AttributeName {
-    attributes_of(class).into_iter().find(|attribute| attribute.name == name).expect(name)
+    attributes_of(V2, class).into_iter().find(|attribute| attribute.name == name).expect(name)
 }
 
 /// `Name=hex` for each value, in the order of the names.
@@ -92,7 +93,7 @@ fn written(output: &Output) -> String {
         }
         Output::Hla(HlaCommand::Delete { key }) => format!("out delete {}", key.0),
         Output::Hla(HlaCommand::Send { class, values, tag }) => {
-            let name = class.name().rsplit('.').next().unwrap_or_default();
+            let name = class.short_name();
             let values = list(values.iter().map(|(name, value)| (*name, value)));
             format!("out send {name} tag={} {values}", hex(tag))
         }
@@ -176,7 +177,7 @@ impl Player {
                     .iter()
                     .map(|text| {
                         let (name, value) = value(text);
-                        let known = class.parameters().iter().find(|known| **known == name);
+                        let known = class.parameters(V2).iter().find(|known| **known == name);
                         (*known.expect("a parameter"), value)
                     })
                     .collect();

@@ -1120,8 +1120,15 @@ impl Bridge {
         let translate = &self.config.translate;
         let wanted = translate.hla_to_dis
             && match class {
-                InteractionClass::WeaponFire | InteractionClass::MunitionDetonation => translate.warfare,
-                _ => translate.radio,
+                InteractionClass::WeaponFire
+                | InteractionClass::ExpendableFire
+                | InteractionClass::MunitionDetonation
+                | InteractionClass::ExpendableBurst
+                | InteractionClass::Explosion => translate.warfare,
+                InteractionClass::EncodedAudioRadioSignal
+                | InteractionClass::RawBinaryRadioSignal
+                | InteractionClass::ApplicationSpecificRadioSignal
+                | InteractionClass::DatabaseIndexRadioSignal => translate.radio,
             };
         if !wanted {
             return;

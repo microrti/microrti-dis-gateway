@@ -7,6 +7,18 @@ versions of MicroRTI, whose published crates it uses (`microrti-client` and `mic
 
 ## [Unreleased]
 
+### Added
+
+- `rpr::v3`: the names and the datatypes of the RPR FOM 3.0. The gateway does not run on that version yet, and
+  still refuses it.
+
+### Changed
+
+- For code that uses the crate as a library: names depend on the version of the RPR FOM (`rpr::RprVersion`).
+  `ObjectClass::all(version)` and `InteractionClass::all(version)` replace the constants `ALL`;
+  `InteractionClass::name`, `InteractionClass::parameters`, `names::attributes_of` and
+  `hla::HandleTable::resolve` take a version.
+
 ## [0.2.1] - 2026-12-30
 
 ### Fixed

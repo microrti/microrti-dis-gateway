@@ -25,7 +25,9 @@ use microrti_dis_gateway::dis::timestamp::timestamp_at;
 use microrti_dis_gateway::hla::{FederateCounters, FederateStats, HandleTable};
 use microrti_dis_gateway::net::NetMode;
 use microrti_dis_gateway::rpr::names::test_fom_module;
-use microrti_dis_gateway::rpr::{AttributeValues, InteractionClass, ObjectClass, ParameterValues};
+use microrti_dis_gateway::rpr::{
+    AttributeValues, InteractionClass, ObjectClass, ParameterValues, RprVersion,
+};
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -348,9 +350,9 @@ impl TestFederate {
             None => rti.connect(federate, CallbackModel::Immediate).expect("connect"),
         };
         rti.join_federation_execution_with_name(&unique("observer"), "test", federation).expect("join");
-        let table = HandleTable::resolve(&rti);
+        let table = HandleTable::resolve(&rti, RprVersion::V2);
         assert!(table.missing.is_empty(), "the test module lacks {:?}", table.missing);
-        for class in ObjectClass::ALL {
+        for &class in ObjectClass::all(RprVersion::V2) {
             let handle = table.class(class).expect("class").clone();
             let attributes = table.attributes_of_class(class);
             if attributes.is_empty() || class == ObjectClass::EmbeddedSystem {
@@ -359,7 +361,7 @@ impl TestFederate {
             rti.subscribe_object_class_attributes(&handle, &attributes).expect("subscribe");
             rti.publish_object_class_attributes(&handle, &attributes).expect("publish");
         }
-        for class in InteractionClass::ALL {
+        for &class in InteractionClass::all(RprVersion::V2) {
             let handle = table.interaction(class).expect("interaction").clone();
             rti.subscribe_interaction_class(&handle).expect("subscribe");
             rti.publish_interaction_class(&handle).expect("publish");

@@ -1,5 +1,5 @@
-//! The object classes, attributes, interaction classes and parameters of the RPR FOM 2.0 the gateway
-//! uses, by name.
+//! The object classes, attributes, interaction classes and parameters of the RPR FOM the gateway uses, by
+//! name, for the versions 2.0 and 3.0 ([`RprVersion`]).
 //!
 //! Attributes and parameters are named with the class that declares them: two classes may declare
 //! attributes with the same name (`RadioIndex` of `RadioTransmitter` and of `RadioReceiver`), and the
@@ -7,11 +7,33 @@
 
 use std::fmt;
 
-/// An object class of the RPR FOM 2.0.
+use super::v3;
+
+/// A version of the RPR FOM: a federation execution uses one or the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RprVersion {
+    /// 2.0, SISO-STD-001.1-2015.
+    V2,
+    /// 3.0, SISO-STD-001.1-2025.
+    V3,
+}
+
+impl fmt::Display for RprVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            RprVersion::V2 => "RPR FOM 2.0",
+            RprVersion::V3 => "RPR FOM 3.0",
+        })
+    }
+}
+
+/// An object class of the RPR FOM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ObjectClass {
     /// `BaseEntity`.
     BaseEntity,
+    /// `BaseEntity.EnvironmentalEntity`, which the gateway uses with the RPR FOM 3.0 only.
+    EnvironmentalEntity,
     /// `BaseEntity.PhysicalEntity`.
     PhysicalEntity,
     /// `...PhysicalEntity.Platform`.
@@ -57,8 +79,8 @@ pub enum ObjectClass {
 }
 
 impl ObjectClass {
-    /// Every class, parents before children.
-    pub const ALL: [ObjectClass; 22] = [
+    /// The classes the gateway uses with the RPR FOM 2.0, parents before children.
+    const V2: &'static [ObjectClass] = &[
         ObjectClass::BaseEntity,
         ObjectClass::PhysicalEntity,
         ObjectClass::Platform,
@@ -83,12 +105,20 @@ impl ObjectClass {
         ObjectClass::RadioReceiver,
     ];
 
+    /// The classes the gateway uses with a version of the RPR FOM, parents before children.
+    pub fn all(version: RprVersion) -> &'static [ObjectClass] {
+        match version {
+            RprVersion::V2 => Self::V2,
+            RprVersion::V3 => v3::names::OBJECT_CLASSES,
+        }
+    }
+
     /// The class this one derives from, `None` under `HLAobjectRoot`.
     pub fn parent(self) -> Option<ObjectClass> {
         use ObjectClass::*;
         match self {
             BaseEntity | EmbeddedSystem => None,
-            PhysicalEntity => Some(BaseEntity),
+            PhysicalEntity | EnvironmentalEntity => Some(BaseEntity),
             Platform | Lifeform | CulturalFeature | Expendables | Munition | Radio | Sensor | Supplies => {
                 Some(PhysicalEntity)
             }
@@ -104,6 +134,7 @@ impl ObjectClass {
         use ObjectClass::*;
         match self {
             BaseEntity => "BaseEntity",
+            EnvironmentalEntity => "EnvironmentalEntity",
             PhysicalEntity => "PhysicalEntity",
             Platform => "Platform",
             Aircraft => "Aircraft",
@@ -180,11 +211,12 @@ impl fmt::Display for AttributeName {
     }
 }
 
-const fn attribute(class: ObjectClass, name: &'static str) -> AttributeName {
+pub(crate) const fn attribute(class: ObjectClass, name: &'static str) -> AttributeName {
     AttributeName { class, name }
 }
 
-/// The attributes the gateway uses.
+/// The attributes the gateway uses with the RPR FOM 2.0; those of the RPR FOM 3.0 with the same name are the
+/// same constants, the others are in [`v3::names::attr`].
 pub mod attr {
     use super::ObjectClass::*;
     use super::{AttributeName, attribute};
@@ -412,9 +444,17 @@ impl Flag {
     }
 }
 
-/// The attributes of an object class the gateway reads and writes: those declared by the class and its
-/// ancestors.
-pub fn attributes_of(class: ObjectClass) -> Vec<AttributeName> {
+/// The attributes of an object class the gateway reads and writes with a version of the RPR FOM: those
+/// declared by the class and its ancestors.
+pub fn attributes_of(version: RprVersion, class: ObjectClass) -> Vec<AttributeName> {
+    let all = match version {
+        RprVersion::V2 => attributes_of_version_2(),
+        RprVersion::V3 => v3::names::ATTRIBUTES.to_vec(),
+    };
+    all.into_iter().filter(|a| class.is_a(a.class)).collect()
+}
+
+fn attributes_of_version_2() -> Vec<AttributeName> {
     use attr::*;
     let all = [
         ENTITY_TYPE,
@@ -457,19 +497,22 @@ pub fn attributes_of(class: ObjectClass) -> Vec<AttributeName> {
         RECEIVED_TRANSMITTER_IDENTIFIER,
         RECEIVER_OPERATIONAL_STATUS,
     ];
-    all.into_iter()
-        .chain(Flag::ALL.iter().map(|flag| flag.attribute()))
-        .filter(|a| class.is_a(a.class))
-        .collect()
+    all.into_iter().chain(Flag::ALL.iter().map(|flag| flag.attribute())).collect()
 }
 
-/// An interaction class of the RPR FOM 2.0.
+/// An interaction class of the RPR FOM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InteractionClass {
     /// `WeaponFire`.
     WeaponFire,
+    /// `Fire.ExpendableFire`, with the RPR FOM 3.0 only.
+    ExpendableFire,
     /// `MunitionDetonation`.
     MunitionDetonation,
+    /// `Detonation.ExpendableBurst`, with the RPR FOM 3.0 only.
+    ExpendableBurst,
+    /// `Detonation.Explosion`, with the RPR FOM 3.0 only.
+    Explosion,
     /// `RadioSignal.EncodedAudioRadioSignal`.
     EncodedAudioRadioSignal,
     /// `RadioSignal.RawBinaryRadioSignal`.
@@ -481,8 +524,8 @@ pub enum InteractionClass {
 }
 
 impl InteractionClass {
-    /// Every class.
-    pub const ALL: [InteractionClass; 6] = [
+    /// The classes the gateway uses with the RPR FOM 2.0.
+    const V2: &'static [InteractionClass] = &[
         InteractionClass::WeaponFire,
         InteractionClass::MunitionDetonation,
         InteractionClass::EncodedAudioRadioSignal,
@@ -491,27 +534,38 @@ impl InteractionClass {
         InteractionClass::DatabaseIndexRadioSignal,
     ];
 
-    /// The full name, from `HLAinteractionRoot`.
-    pub fn name(self) -> &'static str {
-        match self {
-            InteractionClass::WeaponFire => "HLAinteractionRoot.WeaponFire",
-            InteractionClass::MunitionDetonation => "HLAinteractionRoot.MunitionDetonation",
-            InteractionClass::EncodedAudioRadioSignal => {
-                "HLAinteractionRoot.RadioSignal.EncodedAudioRadioSignal"
-            }
-            InteractionClass::RawBinaryRadioSignal => "HLAinteractionRoot.RadioSignal.RawBinaryRadioSignal",
-            InteractionClass::ApplicationSpecificRadioSignal => {
-                "HLAinteractionRoot.RadioSignal.ApplicationSpecificRadioSignal"
-            }
-            InteractionClass::DatabaseIndexRadioSignal => {
-                "HLAinteractionRoot.RadioSignal.DatabaseIndexRadioSignal"
-            }
+    /// The classes the gateway uses with a version of the RPR FOM.
+    pub fn all(version: RprVersion) -> &'static [InteractionClass] {
+        match version {
+            RprVersion::V2 => Self::V2,
+            RprVersion::V3 => v3::names::INTERACTION_CLASSES,
         }
     }
 
-    /// The names of the parameters the gateway reads and writes.
-    pub fn parameters(self) -> &'static [&'static str] {
+    /// The full name, from `HLAinteractionRoot`; a class of one version only has the name it has there.
+    pub fn name(self, version: RprVersion) -> &'static str {
+        match (version, self) {
+            (RprVersion::V2, InteractionClass::WeaponFire) => "HLAinteractionRoot.WeaponFire",
+            (RprVersion::V2, InteractionClass::MunitionDetonation) => "HLAinteractionRoot.MunitionDetonation",
+            // The other classes of the RPR FOM 2.0 kept their names.
+            _ => v3::names::interaction_name(self),
+        }
+    }
+
+    /// The class's own name, the same in both versions.
+    pub fn short_name(self) -> &'static str {
+        self.name(RprVersion::V3).rsplit('.').next().unwrap_or_default()
+    }
+
+    /// The names of the parameters the gateway reads and writes; none for a class the version does not have.
+    pub fn parameters(self, version: RprVersion) -> &'static [&'static str] {
+        if version == RprVersion::V3 {
+            return v3::names::parameters(self);
+        }
         match self {
+            InteractionClass::ExpendableFire
+            | InteractionClass::ExpendableBurst
+            | InteractionClass::Explosion => &[],
             InteractionClass::WeaponFire => &[
                 "EventIdentifier",
                 "FireControlSolutionRange",
@@ -575,7 +629,7 @@ impl InteractionClass {
 
 impl fmt::Display for InteractionClass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name().rsplit('.').next().unwrap_or_default())
+        f.write_str(self.short_name())
     }
 }
 
@@ -596,7 +650,7 @@ pub fn test_fom_module() -> String {
         let indent = "  ".repeat(depth);
         out.push_str(&format!("{indent}<objectClass>\n{indent}  <name>{}</name>\n", class.short_name()));
         out.push_str(&format!("{indent}  <sharing>PublishSubscribe</sharing>\n"));
-        for attribute in attributes_of(class).into_iter().filter(|a| a.class == class) {
+        for attribute in attributes_of(RprVersion::V2, class).into_iter().filter(|a| a.class == class) {
             out.push_str(&format!(
                 "{indent}  <attribute>\n{indent}    <name>{}</name>\n{indent}    <dataType>HLAopaqueData</dataType>\n\
                  {indent}    <updateType>Conditional</updateType>\n{indent}    <updateCondition>NA</updateCondition>\n\
@@ -606,7 +660,7 @@ pub fn test_fom_module() -> String {
                 attribute.name
             ));
         }
-        for child in ObjectClass::ALL.into_iter().filter(|c| c.parent() == Some(class)) {
+        for &child in ObjectClass::V2.iter().filter(|c| c.parent() == Some(class)) {
             object(child, depth + 1, out);
         }
         out.push_str(&format!("{indent}</objectClass>\n"));
@@ -633,17 +687,17 @@ pub fn test_fom_module() -> String {
          <description>RPR FOM 2.0 names with opaque datatypes, for tests of microrti-dis-gateway</description>\n  \
          </modelIdentification>\n  <objects>\n    <objectClass>\n      <name>HLAobjectRoot</name>\n",
     );
-    for root in ObjectClass::ALL.into_iter().filter(|c| c.parent().is_none()) {
+    for &root in ObjectClass::V2.iter().filter(|c| c.parent().is_none()) {
         object(root, 3, &mut out);
     }
     out.push_str("    </objectClass>\n  </objects>\n  <interactions>\n    <interactionClass>\n      <name>HLAinteractionRoot</name>\n");
     for class in [InteractionClass::WeaponFire, InteractionClass::MunitionDetonation] {
-        interaction(class.name().rsplit('.').next().unwrap_or_default(), class.parameters(), 3, &mut out);
+        interaction(class.short_name(), class.parameters(RprVersion::V2), 3, &mut out);
         out.push_str("      </interactionClass>\n");
     }
     interaction("RadioSignal", &[], 3, &mut out);
-    for class in InteractionClass::ALL.into_iter().filter(|c| c.name().contains(".RadioSignal.")) {
-        interaction(class.name().rsplit('.').next().unwrap_or_default(), class.parameters(), 4, &mut out);
+    for class in InteractionClass::V2.iter().filter(|c| c.name(RprVersion::V2).contains(".RadioSignal.")) {
+        interaction(class.short_name(), class.parameters(RprVersion::V2), 4, &mut out);
         out.push_str("        </interactionClass>\n");
     }
     out.push_str("      </interactionClass>\n    </interactionClass>\n  </interactions>\n</objectModel>\n");
@@ -658,22 +712,31 @@ mod tests {
     fn full_names_follow_the_hierarchy() {
         assert_eq!(ObjectClass::Aircraft.name(), "HLAobjectRoot.BaseEntity.PhysicalEntity.Platform.Aircraft");
         assert_eq!(ObjectClass::RadioReceiver.name(), "HLAobjectRoot.EmbeddedSystem.RadioReceiver");
-        for class in ObjectClass::ALL {
-            if let Some(parent) = class.parent() {
-                let position = |c| ObjectClass::ALL.iter().position(|x| *x == c);
-                assert!(position(parent) < position(class), "{class} listed before its parent");
+        for version in [RprVersion::V2, RprVersion::V3] {
+            for class in ObjectClass::all(version) {
+                if let Some(parent) = class.parent() {
+                    let position = |c| ObjectClass::all(version).iter().position(|x| *x == c);
+                    assert!(
+                        position(parent).is_some(),
+                        "{version}: {parent}, the parent of {class}, is missing"
+                    );
+                    assert!(
+                        position(parent) < position(*class),
+                        "{version}: {class} listed before its parent"
+                    );
+                }
             }
         }
     }
 
     #[test]
     fn classes_have_their_ancestors_attributes_only() {
-        let aircraft = attributes_of(ObjectClass::Aircraft);
+        let aircraft = attributes_of(RprVersion::V2, ObjectClass::Aircraft);
         assert!(aircraft.contains(&attr::SPATIAL));
         assert!(aircraft.contains(&Flag::LandingLightsOn.attribute()));
         assert!(!aircraft.contains(&attr::STANCE_CODE));
         assert!(!aircraft.contains(&Flag::FlashLightsOn.attribute()));
-        let receiver = attributes_of(ObjectClass::RadioReceiver);
+        let receiver = attributes_of(RprVersion::V2, ObjectClass::RadioReceiver);
         assert!(receiver.contains(&attr::HOST_ENTITY_IDENTIFIER));
         assert!(receiver.contains(&attr::RECEIVER_RADIO_INDEX));
         assert!(!receiver.contains(&attr::TRANSMITTER_RADIO_INDEX));
