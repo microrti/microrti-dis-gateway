@@ -217,5 +217,8 @@ Not verified yet:
   the body acceleration turned into world axes by the starting orientation, and the velocity taken in
   world axes; whether every version of DIS gives the velocity of these algorithms in world axes has not
   been checked against the standard.
+* The RPR FOM 3.0 (SISO-STD-001.1-2025) is not supported. It keeps enough names of version 2.0 for the gateway
+  to join with a warning about the missing parts, but its datatypes differ: the values would be wrong. Give
+  the gateway the modules of version 2.0 only.
 * No HLA time management: DIS is real time, and so is the gateway.
 * IPv4 only on the DIS side.
