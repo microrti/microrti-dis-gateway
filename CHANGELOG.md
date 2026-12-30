@@ -21,7 +21,7 @@ versions of MicroRTI, whose published crates it uses (`microrti-client` and `mic
 
 - A test of the running gateway through the loss of its RTI and its replacement by another one.
 - The README says how long the gateway tries to resume a lost session before it gives it up, and which
-  versions of the MicroRTI server it was tried with.
+  versions of the MicroRTI server it was tried with. It also says that the RPR FOM 3.0 is not supported.
 
 ## [0.1.1] - 2026-12-18
 

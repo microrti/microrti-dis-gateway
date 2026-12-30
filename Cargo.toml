@@ -35,8 +35,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
-# The integration tests run the gateway against an RTI in the test process, and one test against the
-# `microrti` server over the Federate Protocol.
+# The integration tests run the gateway against an RTI in the test process, and those of tests/server.rs
+# against the `microrti` server over the Federate Protocol.
 microrti-client = { version = "0.8", features = ["embedded"] }
 microrti = "0.8"
 # An independent implementation of IEEE 1278.1-2012 (BSD-2-Clause): what the codec writes it reads, and
