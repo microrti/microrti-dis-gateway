@@ -136,6 +136,18 @@ gateway; an object discovered in the federation is sent to DIS. Four layers keep
   `settings = ["FED_TIMEOUT_RECONNECT=30"]` in `[hla]`. At start-up, an RTI that
   cannot be reached, a FOM without the RPR classes or the RPR FOM 3.0 stops the gateway with an error.
 * A late joiner that asks for the values of the gateway's objects (Request Attribute Value Update) gets them.
+* The gateway achieves every synchronization point as soon as it is announced, those already pending when it
+  joins included: it has nothing to prepare, and keeps no federation waiting.
+* **A federation with the gateway in it cannot be saved or restored.** The gateway keeps no state to go back
+  to, and says so: it answers that its save, or its restoration, failed. The federation is told at once that
+  the save failed (Federation Not Saved) and goes on; without that answer it would wait for ever. To save a
+  federation, stop the gateway first and start it again afterwards: it registers every live DIS object again.
+* While a save lasts the RTI refuses updates, interactions and registrations. What DIS sends meanwhile
+  waits and is carried out afterwards: the latest values of each entity, its interactions in order (at most
+  10,000, the next ones are dropped and counted). A gateway that starts during a save or a restoration, when
+  nobody can join, waits for the end.
+* After a restoration, whose failure leaves the state of the federates undefined, the gateway leaves the
+  federation and joins it again as if it had lost it (with `hla.reconnect = false` it stops with an error).
 
 ## Older simulators
 
@@ -158,7 +170,9 @@ parameters, and DIS 7 Entity State Update PDUs are never sent.
 The log (`--log` or `RUST_LOG`) says what starts and stops, the first PDU of each type not translated,
 conflicts, timeouts, and every `timing.stats_interval` a line of counters: PDUs in and out by type, echoes,
 PDUs about federation objects, other exercises, malformed PDUs, datagram faults, registrations, updates,
-interactions, timeouts, heartbeats, and the commands waiting for the RTI. `dump` shows what is on the wire.
+interactions, timeouts, heartbeats, and the commands waiting for the RTI; then, about the RTI, the
+synchronization points achieved, the saves and restorations declined, the commands kept back by a save and
+carried out after it, the interactions dropped and the services that failed. `dump` shows what is on the wire.
 The objects the gateway registers are named `dis.<site>.<application>.<entity>` (`.tx<n>` and `.rx<n>` for
 radios), which `microrti-cli federation objects` shows.
 
@@ -208,7 +222,8 @@ What the gateway is checked against, apart from its own tests:
   their XML and runs the gateway on them; the server decodes what the gateway writes.
 * **Trials** with federates in Rust, Python, Java and C++ and two gateways: entities, fire, detonations and
   radios cross from one DIS network to the other through the federation, nothing comes back, timeouts and
-  heartbeats behave.
+  heartbeats behave. With a gateway in it, a federation passes its synchronization points at once, and a save
+  requested by another federate fails at once, what DIS sent meanwhile arriving after it.
 
 Not verified yet:
 
@@ -226,4 +241,11 @@ Not verified yet:
   world axes; whether every version of DIS gives the velocity of these algorithms in world axes has not
   been checked against the standard.
 * No HLA time management: DIS is real time, and so is the gateway.
+* No federation save or restoration (see "Life cycle").
+* An entity the gateway has no leaf class for is registered in a class above: `Platform` for a platform
+  outside the domains land, air, surface, subsurface and space, `PhysicalEntity` for the kinds "other" and
+  "environmental" and the unknown ones. The RPR FOM 2.0 marks these two classes as subscribed to only.
+* The PDU status of DIS 7 is not read. It says whether a Fire or a Detonation is about a munition, an
+  expendable (chaff, flare) or another explosion: all of them reach the federation as `WeaponFire` and
+  `MunitionDetonation`, the RPR FOM 2.0 having no class for the others.
 * IPv4 only on the DIS side.

@@ -5,6 +5,7 @@ mod common;
 
 mod anti_echo;
 mod bridge;
+mod coordination;
 mod entities;
 mod fom_version;
 mod lifecycle;

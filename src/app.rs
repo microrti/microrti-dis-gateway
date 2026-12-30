@@ -4,7 +4,8 @@
 //! the federate, and a periodic tick. What it produces is sent at once: PDUs on the socket, commands to
 //! the federate's worker. When the federate loses its link to the RTI the core deactivates the
 //! federation's objects on DIS, and the gateway joins again after `hla.reconnect_interval` (unless
-//! reconnection is off); the DIS objects are then registered again.
+//! reconnection is off); the DIS objects are then registered again. The gateway leaves and joins again in
+//! the same way when the federation execution went through a restoration, which it does not support.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -20,7 +21,7 @@ use tracing::{debug, info, warn};
 
 use crate::bridge::{Bridge, BridgeConfig, Moment, Output, Stats};
 use crate::config::{Config, seconds};
-use crate::hla::{EventSender, Federate, FromHla, JoinOptions, fom_module};
+use crate::hla::{EventSender, Federate, FederateCounters, FromHla, JoinOptions, fom_module};
 use crate::net::describe;
 
 /// Makes the RTI ambassador of each connection: [`RtiAmbassador::new`] for a networked RTI, an
@@ -62,10 +63,11 @@ async fn start_federate(
     factory: AmbassadorFactory,
     options: JoinOptions,
     events: EventSender,
+    counters: FederateCounters,
 ) -> Result<Federate> {
     tokio::task::spawn_blocking(move || {
         let rti = factory().with_call_timeout(Some(options.call_timeout));
-        Federate::start(rti, &options, events)
+        Federate::start_counting(rti, &options, events, counters)
     })
     .await
     .context("the connection task failed")?
@@ -80,6 +82,7 @@ pub struct Gateway {
     factory: AmbassadorFactory,
     options: JoinOptions,
     federate: Option<Federate>,
+    counters: FederateCounters,
     events: EventSender,
     incoming: UnboundedReceiver<FromHla>,
 }
@@ -92,8 +95,18 @@ impl std::fmt::Debug for Gateway {
 
 impl Gateway {
     /// Opens the DIS socket and joins the federation. Fails when either cannot be done: at start-up a
-    /// configuration error is better reported than retried.
+    /// configuration error is better reported than retried. While the federation execution is being saved or
+    /// restored nobody can join it: the gateway waits for the end.
     pub async fn start(config: Config, factory: AmbassadorFactory) -> Result<Gateway> {
+        Self::start_counting(config, factory, FederateCounters::default()).await
+    }
+
+    /// [`Gateway::start`] with counters of the caller, who can read them while the gateway starts and runs.
+    pub async fn start_counting(
+        config: Config,
+        factory: AmbassadorFactory,
+        counters: FederateCounters,
+    ) -> Result<Gateway> {
         config.validate()?;
         let endpoint = config.endpoint();
         let socket = endpoint
@@ -101,7 +114,8 @@ impl Gateway {
             .with_context(|| format!("cannot open the DIS socket ({})", describe(&endpoint)))?;
         let (events, incoming) = unbounded_channel();
         let options = join_options(&config);
-        let federate = start_federate(Arc::clone(&factory), options.clone(), events.clone()).await?;
+        let federate =
+            start_federate(Arc::clone(&factory), options.clone(), events.clone(), counters.clone()).await?;
         info!(
             dis = describe(&endpoint),
             exercise = config.dis.exercise_id,
@@ -121,6 +135,7 @@ impl Gateway {
             factory,
             options,
             federate: Some(federate),
+            counters,
             events,
             incoming,
         })
@@ -165,7 +180,11 @@ impl Gateway {
                         warn!("the federation is lost: {reason}");
                         self.bridge.hla_lost(Moment::current());
                         if let Some(federate) = self.federate.take() {
-                            tokio::task::spawn_blocking(move || federate.stop(false));
+                            tokio::task::spawn_blocking(move || {
+                                if let Err(error) = federate.stop(false) {
+                                    warn!("leaving the federation: {error:#}");
+                                }
+                            });
                         }
                         if !self.config.hla.reconnect {
                             self.flush(&mut send_failures).await;
@@ -181,7 +200,12 @@ impl Gateway {
                         info!(rti = self.config.hla.rti, "joining the federation again");
                         // A fresh channel: events of the lost session must not reach the new one.
                         let (events, incoming) = unbounded_channel();
-                        let task = tokio::spawn(start_federate(Arc::clone(&self.factory), self.options.clone(), events.clone()));
+                        let task = tokio::spawn(start_federate(
+                            Arc::clone(&self.factory),
+                            self.options.clone(),
+                            events.clone(),
+                            self.counters.clone(),
+                        ));
                         self.events = events;
                         reconnecting = Some((task, incoming));
                     }
@@ -206,7 +230,8 @@ impl Gateway {
                 _ = stats_tick.tick(), if !stats_period.is_zero() => {
                     let (dis, federation) = self.bridge.object_counts();
                     let backlog = self.federate.as_ref().map_or(0, Federate::backlog);
-                    info!(dis_objects = dis, federation_objects = federation, backlog, "{}", self.bridge.stats());
+                    let (stats, federate) = (self.bridge.stats(), self.counters.snapshot());
+                    info!(dis_objects = dis, federation_objects = federation, backlog, "{stats}; {federate}");
                 },
             }
             self.flush(&mut send_failures).await;
@@ -224,7 +249,7 @@ impl Gateway {
             }
         }
         let stats = self.bridge.stats().clone();
-        info!("{stats}");
+        info!("{stats}; {}", self.counters.snapshot());
         Ok(stats)
     }
 

@@ -11,9 +11,10 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime};
 
 use microrti_client::embedded::{EmbeddedRti, RtiConfig};
+use microrti_client::proto::{CallRequest, CallResponse, CallbackResponse, ExceptionData, call_response};
 use microrti_client::{
-    AttributeHandleValueMap, Callback, CallbackFn, CallbackModel, FomModule, ObjectInstanceHandle,
-    RtiAmbassador, RtiConfiguration,
+    AttributeHandleValueMap, Callback, CallbackFn, CallbackModel, FomModule, LinkCallback, LinkError,
+    LinkState, ObjectInstanceHandle, RtiAmbassador, RtiConfiguration, RtiLink, RtiResult, request_name,
 };
 use microrti_dis_gateway::app::{AmbassadorFactory, Gateway};
 use microrti_dis_gateway::bridge::Stats;
@@ -21,7 +22,7 @@ use microrti_dis_gateway::config::Config;
 use microrti_dis_gateway::dis::frame::{PduHeader, SplitOptions, split};
 use microrti_dis_gateway::dis::pdu::{self, Body, Pdu};
 use microrti_dis_gateway::dis::timestamp::timestamp_at;
-use microrti_dis_gateway::hla::HandleTable;
+use microrti_dis_gateway::hla::{FederateCounters, FederateStats, HandleTable};
 use microrti_dis_gateway::net::NetMode;
 use microrti_dis_gateway::rpr::names::test_fom_module;
 use microrti_dis_gateway::rpr::{AttributeValues, InteractionClass, ObjectClass, ParameterValues};
@@ -83,6 +84,7 @@ pub struct Harness {
     pub embedded: Option<EmbeddedRti>,
     pub peer: UdpSocket,
     pub gateway: SocketAddr,
+    pub counters: FederateCounters,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<anyhow::Result<Stats>>,
     _fom: TempFile,
@@ -107,13 +109,11 @@ impl Harness {
         let factory_rti = embedded.clone();
         let factory: AmbassadorFactory = Arc::new(move || factory_rti.ambassador());
         let name = federation.to_owned();
-        let mut harness = Harness::start_with(factory, Some(embedded), |config| {
+        Harness::start_with(factory, Some(embedded), |config| {
             config.hla.federation = name;
             customize(config);
         })
-        .await;
-        harness.federation = federation.to_owned();
-        harness
+        .await
     }
 
     /// A gateway whose ambassadors come from `factory`.
@@ -122,18 +122,29 @@ impl Harness {
         embedded: Option<EmbeddedRti>,
         customize: impl FnOnce(&mut Config),
     ) -> Harness {
+        Harness::start_counting(factory, embedded, FederateCounters::default(), customize).await
+    }
+
+    /// [`Harness::start_with`] with counters the test reads while the gateway starts.
+    pub async fn start_counting(
+        factory: AmbassadorFactory,
+        embedded: Option<EmbeddedRti>,
+        counters: FederateCounters,
+        customize: impl FnOnce(&mut Config),
+    ) -> Harness {
         let peer = UdpSocket::bind("127.0.0.1:0").await.expect("bind the DIS peer");
         let fom = test_fom_file();
-        let federation = unique("dis");
-        let mut config = config(&federation, &fom, peer.local_addr().expect("peer address"));
+        let mut config = config(&unique("dis"), &fom, peer.local_addr().expect("peer address"));
         customize(&mut config);
-        let gateway = Gateway::start(config, factory).await.expect("start the gateway");
+        let federation = config.hla.federation.clone();
+        let gateway =
+            Gateway::start_counting(config, factory, counters.clone()).await.expect("start the gateway");
         let address = gateway.local_addr().expect("gateway address");
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(gateway.run(async {
             let _ = stopped.await;
         }));
-        Harness { federation, embedded, peer, gateway: address, stop: Some(stop), task, _fom: fom }
+        Harness { federation, embedded, peer, gateway: address, counters, stop: Some(stop), task, _fom: fom }
     }
 
     /// Sends a datagram to the gateway.
@@ -165,6 +176,11 @@ impl Harness {
                 }
             }
         }
+    }
+
+    /// Waits until the counters of the gateway's federate satisfy `done`.
+    pub async fn counted(&self, what: &str, done: impl Fn(&FederateStats) -> bool) {
+        counted(&self.counters, what, done).await;
     }
 
     /// Stops the gateway and returns its counters.
@@ -200,6 +216,80 @@ impl Harness {
     pub fn federate(&self) -> TestFederate {
         let embedded = self.embedded.as_ref().expect("an embedded RTI");
         TestFederate::join(embedded.ambassador(), &self.federation)
+    }
+}
+
+/// Waits until `counters` satisfy `done`.
+pub async fn counted(counters: &FederateCounters, what: &str, done: impl Fn(&FederateStats) -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !done(&counters.snapshot()) {
+        assert!(Instant::now() < deadline, "{what}: {:?}", counters.snapshot());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// What [`Refusing`] answers to a service, by the name of its request; `None`: what the RTI answers.
+pub type Refusal = Arc<dyn Fn(&str) -> Option<&'static str> + Send + Sync>;
+
+/// The link to an RTI that refuses some services with the exception `refusal` names, without asking the RTI.
+pub struct Refusing {
+    link: Arc<dyn RtiLink>,
+    refusal: Refusal,
+}
+
+impl Refusing {
+    /// An ambassador factory on `embedded` through such links.
+    pub fn factory(embedded: &EmbeddedRti, refusal: Refusal) -> AmbassadorFactory {
+        let embedded = embedded.clone();
+        Arc::new(move || {
+            RtiAmbassador::with_link(Arc::new(Refusing {
+                link: embedded.link(),
+                refusal: Arc::clone(&refusal),
+            }))
+        })
+    }
+
+    /// Refuses the first `count` requests named `request` with `exception`.
+    pub fn first(count: usize, request: &'static str, exception: &'static str) -> Refusal {
+        let refused = AtomicUsize::new(0);
+        Arc::new(move |name| {
+            (name == request && refused.fetch_add(1, Ordering::SeqCst) < count).then_some(exception)
+        })
+    }
+
+    fn refuse(&self, request: &CallRequest) -> Option<CallResponse> {
+        let exception = (self.refusal)(request_name(request.call_request.as_ref()?))?;
+        Some(CallResponse {
+            call_response: Some(call_response::CallResponse::ExceptionData(ExceptionData {
+                exception_name: exception.to_owned(),
+                details: "refused by the test".to_owned(),
+            })),
+        })
+    }
+}
+
+impl RtiLink for Refusing {
+    fn call(&self, request: CallRequest) -> Result<CallResponse, LinkError> {
+        match self.refuse(&request) {
+            Some(refused) => Ok(refused),
+            None => self.link.call(request),
+        }
+    }
+
+    fn next_callback(&self, timeout: Option<Duration>) -> Result<Option<LinkCallback>, LinkError> {
+        self.link.next_callback(timeout)
+    }
+
+    fn respond(&self, id: u64, response: CallbackResponse) -> Result<(), LinkError> {
+        self.link.respond(id, response)
+    }
+
+    fn state(&self) -> LinkState {
+        self.link.state()
+    }
+
+    fn close(&self) {
+        self.link.close();
     }
 }
 
@@ -292,6 +382,41 @@ impl TestFederate {
                     Err(_) => return None,
                 }
             }
+        })
+    }
+
+    /// Invokes services, which must succeed.
+    pub fn call<T>(&self, services: impl FnOnce(&RtiAmbassador) -> RtiResult<T>) -> T {
+        tokio::task::block_in_place(|| services(&self.rti)).expect("the RTI accepts the services")
+    }
+
+    /// Registers a synchronization point of the whole federation and waits for its announcement.
+    pub fn register_point(&self, label: &str) {
+        self.call(|rti| rti.register_federation_synchronization_point(label, b""));
+        self.announced(label).expect("the synchronization point is announced");
+    }
+
+    /// Waits for the announcement of a synchronization point.
+    pub fn announced(&self, label: &str) -> Option<()> {
+        self.wait_for(|callback| match callback {
+            Callback::AnnounceSynchronizationPoint { synchronization_point_label, .. }
+                if synchronization_point_label == label =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+    }
+
+    /// Waits until the federation is synchronized at a point; how many federates failed to.
+    pub fn synchronized(&self, label: &str) -> Option<usize> {
+        self.wait_for(|callback| match callback {
+            Callback::FederationSynchronized { synchronization_point_label, failed_to_sync_set }
+                if synchronization_point_label == label =>
+            {
+                Some(failed_to_sync_set.len())
+            }
+            _ => None,
         })
     }
 

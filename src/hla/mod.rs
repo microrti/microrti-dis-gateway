@@ -8,10 +8,19 @@
 //!   by this federate itself are dropped (third layer of the anti-echo defence, whatever the RTI does);
 //! * the core's [`HlaCommand`]s are carried out in order by a worker thread, because services block until
 //!   the RTI answers. When the RTI is slower than DIS, the worker merges the pending updates of each
-//!   object (the latest value of each attribute wins) instead of queueing them without end.
+//!   object (the latest value of each attribute wins) instead of queueing them without end;
+//! * what the federation asks of all its federates is answered in the callback itself, which 12.8 allows,
+//!   so that the gateway keeps nobody waiting, whatever its worker is doing:
+//!   a synchronization point is achieved as soon as it is announced (4.16, 4.17); a federation save and a
+//!   federation restoration are declined (4.22, 4.31), because the gateway keeps no state to restore: they
+//!   fail at once instead of never ending. While they last the RTI refuses most services (4.20, 4.29): the
+//!   commands wait, and are carried out after.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+mod backlog;
+mod counters;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
@@ -19,12 +28,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use microrti_client::{
-    AttributeHandle, AttributeHandleSet, AttributeHandleValueMap, Bytes, Callback, CallbackFn, CallbackModel,
+    AttributeHandle, AttributeHandleSet, AttributeHandleValueMap, Callback, CallbackFn, CallbackModel,
     Credentials, ExceptionKind, FederateHandle, FomModule, InteractionClassHandle, ObjectClassHandle,
     ObjectInstanceHandle, ParameterHandle, ParameterHandleValueMap, ResignAction, RtiAmbassador,
-    RtiConfiguration, RtiError,
+    RtiConfiguration, RtiError, WeakRtiAmbassador,
 };
 use tracing::{debug, info, warn};
+
+use backlog::Backlog;
+pub use counters::{FederateCounters, FederateStats};
 
 use crate::bridge::{HlaCommand, HlaEvent, ObjectKey};
 use crate::rpr::names::{RPR_FOM_3_ATTRIBUTE, RPR_FOM_3_INTERACTION, attributes_of};
@@ -258,8 +270,25 @@ pub fn fom_module(reference: &str) -> FomModule {
     }
 }
 
+/// How long to wait before a service refused for now is tried again.
+const PAUSE: Duration = Duration::from_millis(50);
+
+/// How long to wait before joining is tried again while the federation execution is saved or restored.
+const JOIN_PAUSE: Duration = Duration::from_millis(500);
+
+/// How often the log says that joining still waits.
+const JOIN_REMINDER: Duration = Duration::from_secs(30);
+
+/// Whether the RTI refused a service because the federation execution is being saved or restored: the same
+/// service will be accepted after.
+fn refused_for_now(error: &RtiError) -> bool {
+    matches!(error.kind, ExceptionKind::SaveInProgress | ExceptionKind::RestoreInProgress)
+}
+
 /// What the callbacks and the worker share.
 struct Shared {
+    /// For the services invoked in the callbacks; it does not keep the connection alive.
+    rti: WeakRtiAmbassador,
     table: OnceLock<HandleTable>,
     own: OnceLock<microrti_client::FederateHandle>,
     events: EventSender,
@@ -271,8 +300,13 @@ struct Shared {
     lost: AtomicBool,
     /// The federate is stopping: the worker drops the commands left (resigning deletes the objects).
     stopping: AtomicBool,
-    /// Commands waiting for the worker.
-    backlog: AtomicUsize,
+    /// From Initiate Federate Save (4.20) to Federation Saved (4.23).
+    saving: AtomicBool,
+    /// From Federation Restore Begun (4.29) to Federation Restored (4.32).
+    restoring: AtomicBool,
+    /// Synchronization points announced that could not be achieved because of a save or a restoration.
+    late_points: Mutex<BTreeSet<String>>,
+    counters: FederateCounters,
 }
 
 impl Shared {
@@ -291,7 +325,111 @@ impl Shared {
         self.own.get() == Some(producer)
     }
 
+    /// Whether the federate must provide nothing to the federation for now (4.20, 4.29).
+    fn held(&self) -> bool {
+        self.saving.load(Ordering::SeqCst) || self.restoring.load(Ordering::SeqCst)
+    }
+
+    /// Whether the session is over, or the gateway is: nothing is worth waiting for any more.
+    fn ending(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst) || self.lost.load(Ordering::SeqCst) || self.events.is_closed()
+    }
+
+    /// Reports a failed service (the first ten, then one in a thousand).
+    fn service_failed(&self, what: &str, error: &RtiError) {
+        let failures = self.counters.service_failed();
+        if failures <= 10 || failures.is_multiple_of(1000) {
+            warn!(failures, "{what} failed: {error}");
+        }
+    }
+
+    /// Achieves a synchronization point (4.17): the gateway has nothing to prepare, and a federation waits
+    /// for all its federates.
+    fn achieve(&self, label: String) {
+        let Some(rti) = self.rti.upgrade() else { return };
+        match rti.synchronization_point_achieved(&label, true) {
+            Ok(()) => {
+                self.counters.point_achieved();
+                info!(label, "synchronization point achieved");
+            }
+            // A save or a restoration began between the announcement and the answer.
+            Err(error) if refused_for_now(&error) => {
+                debug!(label, "synchronization point achieved later: {error}");
+                self.late_points.lock().unwrap_or_else(PoisonError::into_inner).insert(label);
+            }
+            Err(error) => {
+                self.service_failed(&format!("Synchronization Point Achieved {label}"), &error);
+            }
+        }
+    }
+
+    fn decline_save(&self, label: &str) {
+        self.saving.store(true, Ordering::SeqCst);
+        warn!(
+            label,
+            "the federation is asked to save its state: this gateway keeps none and declines, the save fails"
+        );
+        let Some(rti) = self.rti.upgrade() else { return };
+        // 4.22 is only accepted after 4.21, but an answer to 4.21 that comes too late changes nothing: without
+        // 4.22 the save would never end.
+        let begun = rti.federate_save_begun();
+        match rti.federate_save_not_complete() {
+            Ok(()) => self.counters.save_declined(),
+            Err(error) => self.service_failed("Federate Save Complete", &begun.err().unwrap_or(error)),
+        }
+    }
+
+    fn decline_restoration(&self, label: &str) {
+        self.restoring.store(true, Ordering::SeqCst);
+        warn!(
+            label,
+            "the federation is asked to go back to a saved state: this gateway kept none and declines, the \
+             restoration fails"
+        );
+        let Some(rti) = self.rti.upgrade() else { return };
+        match rti.federate_restore_not_complete() {
+            Ok(()) => self.counters.restoration_declined(),
+            Err(error) => self.service_failed("Federate Restore Complete", &error),
+        }
+    }
+
+    /// Answers what the federation asks of all its federates, from the moment the gateway has joined;
+    /// returns the other callbacks.
+    fn coordinate(&self, callback: Callback) -> Option<Callback> {
+        match callback {
+            Callback::AnnounceSynchronizationPoint { synchronization_point_label, .. } => {
+                self.achieve(synchronization_point_label)
+            }
+            Callback::InitiateFederateSave { label }
+            | Callback::InitiateFederateSaveWithTime { label, .. } => self.decline_save(&label),
+            Callback::FederationSaved | Callback::FederationNotSaved { .. } => {
+                self.saving.store(false, Ordering::SeqCst);
+                let late =
+                    std::mem::take(&mut *self.late_points.lock().unwrap_or_else(PoisonError::into_inner));
+                for label in late {
+                    self.achieve(label);
+                }
+            }
+            Callback::FederationRestoreBegun => self.restoring.store(true, Ordering::SeqCst),
+            Callback::InitiateFederateRestore { label, .. } => self.decline_restoration(&label),
+            // The state of a federate is undefined after a restoration that failed (4.31.3), and the RTI may
+            // have gone back to the saved state, without the objects of the gateway: a new session has
+            // neither doubt.
+            Callback::FederationRestored | Callback::FederationNotRestored { .. } => self.lose(
+                "the federation went through a restoration, which this gateway does not support".into(),
+            ),
+            other => return Some(other),
+        }
+        None
+    }
+
     fn on_callback(&self, callback: Callback) {
+        // Before the handles are resolved: what was pending when the gateway joined is announced at once
+        // (4.16).
+        let Some(callback) = self.coordinate(callback) else { return };
+        if self.lost.load(Ordering::SeqCst) {
+            return;
+        }
         let Some(table) = self.table.get() else { return };
         let class_in = |map: &Mutex<BTreeMap<ObjectInstanceHandle, ObjectClass>>,
                         object: &ObjectInstanceHandle| {
@@ -408,10 +546,22 @@ impl std::fmt::Debug for Federate {
 
 impl Federate {
     /// Connects `rti`, creates the federation execution if asked to, joins, publishes, subscribes and
-    /// starts the worker. Events go to `events`.
+    /// starts the worker. Events go to `events`. Joining waits for the end of a save or a restoration in
+    /// progress, unless the receiver of `events` goes away.
     pub fn start(rti: RtiAmbassador, options: &JoinOptions, events: EventSender) -> Result<Federate> {
+        Self::start_counting(rti, options, events, FederateCounters::default())
+    }
+
+    /// [`Federate::start`] with counters the caller keeps, such as those of an earlier session.
+    pub fn start_counting(
+        rti: RtiAmbassador,
+        options: &JoinOptions,
+        events: EventSender,
+        counters: FederateCounters,
+    ) -> Result<Federate> {
         let (reservation_sender, reservations) = mpsc::channel();
         let shared = Arc::new(Shared {
+            rti: rti.downgrade(),
             table: OnceLock::new(),
             own: OnceLock::new(),
             events,
@@ -420,7 +570,10 @@ impl Federate {
             reservations: Mutex::new(reservation_sender),
             lost: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
-            backlog: AtomicUsize::new(0),
+            saving: AtomicBool::new(false),
+            restoring: AtomicBool::new(false),
+            late_points: Mutex::new(BTreeSet::new()),
+            counters,
         });
         let callbacks = Arc::clone(&shared);
         let federate = CallbackFn::new(move |callback: Callback| {
@@ -456,7 +609,7 @@ impl Federate {
         let timeout = options.name_reservation_timeout;
         let worker = std::thread::Builder::new()
             .name("hla-worker".to_owned())
-            .spawn(move || Worker::new(worker_rti, worker_shared, reservations, timeout).run(&queue))
+            .spawn(move || Worker::new(worker_rti, worker_shared, queue, reservations, timeout).run())
             .context("cannot start the worker thread")?;
         Ok(Federate {
             rti,
@@ -467,7 +620,35 @@ impl Federate {
         })
     }
 
+    /// Joins, once the federation execution is neither saved nor restored: nobody joins meanwhile (4.11.5).
     fn join(rti: &RtiAmbassador, shared: &Shared, options: &JoinOptions) -> Result<()> {
+        let mut reminder = Instant::now();
+        loop {
+            let error = match Self::try_join(rti, shared, options) {
+                Err(error)
+                    if shared.own.get().is_none()
+                        && error.downcast_ref::<RtiError>().is_some_and(refused_for_now) =>
+                {
+                    error
+                }
+                joined_or_not => return joined_or_not,
+            };
+            shared.counters.join_deferred();
+            if Instant::now() >= reminder {
+                warn!("the gateway waits to join: {error:#}");
+                reminder = Instant::now() + JOIN_REMINDER;
+            }
+            let again = Instant::now() + JOIN_PAUSE;
+            while Instant::now() < again {
+                if shared.ending() {
+                    return Err(error);
+                }
+                std::thread::sleep(PAUSE);
+            }
+        }
+    }
+
+    fn try_join(rti: &RtiAmbassador, shared: &Shared, options: &JoinOptions) -> Result<()> {
         let mut created = false;
         if options.create {
             match rti.create_federation_execution_with_modules(&options.federation, &options.fom_modules) {
@@ -534,46 +715,56 @@ impl Federate {
             if attributes.is_empty() || class == ObjectClass::EmbeddedSystem {
                 continue;
             }
-            rti.publish_object_class_attributes(handle, &attributes)
+            Self::when_allowed(shared, || rti.publish_object_class_attributes(handle, &attributes))
                 .with_context(|| format!("cannot publish {}", class.name()))?;
-            rti.subscribe_object_class_attributes(handle, &attributes)
+            Self::when_allowed(shared, || rti.subscribe_object_class_attributes(handle, &attributes))
                 .with_context(|| format!("cannot subscribe to {}", class.name()))?;
         }
         for class in InteractionClass::ALL {
             let Some(handle) = table.interaction(class) else { continue };
-            rti.publish_interaction_class(handle)
+            Self::when_allowed(shared, || rti.publish_interaction_class(handle))
                 .with_context(|| format!("cannot publish {}", class.name()))?;
-            rti.subscribe_interaction_class(handle)
+            Self::when_allowed(shared, || rti.subscribe_interaction_class(handle))
                 .with_context(|| format!("cannot subscribe to {}", class.name()))?;
         }
         Ok(())
     }
 
-    /// Hands a command to the worker.
-    pub fn send(&self, command: HlaCommand) {
-        if let Some(commands) = &self.commands {
-            self.shared.backlog.fetch_add(1, Ordering::SeqCst);
-            if commands.send(command).is_err() {
-                self.shared.backlog.fetch_sub(1, Ordering::SeqCst);
+    /// Invokes a service of the entry, again while it is refused because of a save or a restoration.
+    fn when_allowed(shared: &Shared, service: impl Fn() -> Result<(), RtiError>) -> Result<(), RtiError> {
+        loop {
+            match service() {
+                Err(error) if refused_for_now(&error) && !shared.ending() => std::thread::sleep(PAUSE),
+                done => return done,
             }
         }
     }
 
-    /// Commands waiting for the worker.
-    pub fn backlog(&self) -> usize {
-        self.shared.backlog.load(Ordering::SeqCst)
+    /// Hands a command to the worker.
+    pub fn send(&self, command: HlaCommand) {
+        if let Some(commands) = &self.commands {
+            self.shared.counters.waits();
+            if commands.send(command).is_err() {
+                self.shared.counters.settled(1);
+            }
+        }
     }
 
-    /// Lets the worker finish, resigns (deleting the gateway's objects), destroys the federation
-    /// execution if `destroy` and nobody else is joined, and disconnects. Whatever fails is reported but
-    /// does not stop the rest.
+    /// Commands waiting for the RTI.
+    pub fn backlog(&self) -> usize {
+        usize::try_from(self.shared.counters.snapshot().waiting).unwrap_or(usize::MAX)
+    }
+
+    /// Lets the worker finish, resigns if still joined (deleting the gateway's objects), destroys the
+    /// federation execution if `destroy` and nobody else is joined, and disconnects. Whatever fails is
+    /// reported but does not stop the rest.
     pub fn stop(mut self, destroy: bool) -> Result<()> {
         self.shared.stopping.store(true, Ordering::SeqCst);
         self.commands.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        if self.shared.lost.load(Ordering::SeqCst) {
+        if self.shared.lost.load(Ordering::SeqCst) && !self.rti.is_joined() {
             self.rti.close();
             return Ok(());
         }
@@ -598,39 +789,41 @@ struct Registered {
     class: ObjectClass,
 }
 
+/// Why a service had no effect.
+enum Failure {
+    /// The federate stops: nothing to report.
+    Ending,
+    /// The RTI refused it.
+    Refused(RtiError),
+}
+
 /// Carries out the core's commands.
 struct Worker {
     rti: RtiAmbassador,
     shared: Arc<Shared>,
+    queue: Receiver<HlaCommand>,
+    backlog: Backlog,
     reservations: Receiver<(String, bool)>,
     reservation_timeout: Duration,
     objects: BTreeMap<ObjectKey, Registered>,
-    failures: u64,
-}
-
-/// At most this many interactions wait in one batch; those that come after them are dropped.
-const MAX_PENDING_INTERACTIONS: usize = 10_000;
-
-/// A step of a batch: a command, or the merged update of an object.
-enum Step {
-    Command(HlaCommand),
-    Update(ObjectKey),
 }
 
 impl Worker {
     fn new(
         rti: RtiAmbassador,
         shared: Arc<Shared>,
+        queue: Receiver<HlaCommand>,
         reservations: Receiver<(String, bool)>,
         timeout: Duration,
     ) -> Self {
         Worker {
             rti,
             shared,
+            queue,
+            backlog: Backlog::default(),
             reservations,
             reservation_timeout: timeout,
             objects: BTreeMap::new(),
-            failures: 0,
         }
     }
 
@@ -638,83 +831,87 @@ impl Worker {
         self.shared.table.get()
     }
 
-    fn run(mut self, queue: &Receiver<HlaCommand>) {
-        while let Ok(first) = queue.recv() {
-            let mut commands = vec![first];
-            commands.extend(queue.try_iter());
-            self.shared.backlog.fetch_sub(commands.len(), Ordering::SeqCst);
-            if self.shared.stopping.load(Ordering::SeqCst) {
-                continue;
+    fn run(mut self) {
+        while !self.shared.ending() {
+            while let Ok(command) = self.queue.try_recv() {
+                self.take(command);
             }
-            let (steps, mut pending) = self.batch(commands);
-            for step in steps {
-                if self.shared.stopping.load(Ordering::SeqCst) {
-                    break;
-                }
-                match step {
-                    Step::Command(command) => self.command(command),
-                    Step::Update(key) => {
-                        if let Some((values, tag)) = pending.remove(&key) {
-                            self.update(key, &values, &tag);
+            if let Some(command) = self.backlog.pop() {
+                self.command(command);
+                self.shared.counters.settled(1);
+            } else if let Ok(command) = self.queue.recv() {
+                self.take(command);
+            } else {
+                break;
+            }
+        }
+        // The commands left are dropped: resigning deletes the objects, a new session registers them again.
+        self.shared.counters.settled(self.backlog.len());
+        while self.queue.recv().is_ok() {
+            self.shared.counters.settled(1);
+        }
+    }
+
+    /// Takes a command in: behind the others, or into the update of the same object that already waits.
+    fn take(&mut self, command: HlaCommand) {
+        let before = self.backlog.len();
+        if !self.backlog.push(command) {
+            let dropped = self.shared.counters.interaction_dropped();
+            if dropped == 1 || dropped.is_multiple_of(1000) {
+                warn!(dropped, "too many interactions wait for the RTI: the next ones are dropped");
+            }
+        }
+        self.shared.counters.settled(before + 1 - self.backlog.len());
+    }
+
+    /// Takes in the commands of the next instants; false when the federate stops.
+    fn pause(&mut self) -> bool {
+        let end = Instant::now() + PAUSE;
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            match self.queue.recv_timeout(left) {
+                Ok(command) => self.take(command),
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+        true
+    }
+
+    /// Invokes a service, once the federation execution is neither saved nor restored.
+    fn call<T>(&mut self, service: impl Fn(&RtiAmbassador) -> Result<T, RtiError>) -> Result<T, Failure> {
+        let mut deferred = false;
+        loop {
+            if !self.shared.held() {
+                match service(&self.rti) {
+                    // The RTI has begun, this federate has not been told yet.
+                    Err(error) if refused_for_now(&error) => {}
+                    answer => {
+                        if deferred {
+                            self.shared.counters.deferred(1 + self.backlog.len());
+                            info!(
+                                commands = 1 + self.backlog.len(),
+                                "the commands kept back are carried out"
+                            );
                         }
+                        return answer.map_err(Failure::Refused);
                     }
                 }
+            }
+            deferred = true;
+            if !self.pause() {
+                return Err(Failure::Ending);
             }
         }
     }
 
-    /// Merges the updates of each object in a batch, keeping the order of everything else.
-    fn batch(
-        &mut self,
-        commands: Vec<HlaCommand>,
-    ) -> (VecDeque<Step>, BTreeMap<ObjectKey, (AttributeValues, Bytes)>) {
-        let mut steps = VecDeque::new();
-        let mut pending: BTreeMap<ObjectKey, (AttributeValues, Bytes)> = BTreeMap::new();
-        let mut interactions = 0usize;
-        for command in commands {
-            match command {
-                HlaCommand::Update { key, values, tag } => match pending.get_mut(&key) {
-                    Some((merged, merged_tag)) => {
-                        merged.extend(values);
-                        *merged_tag = tag;
-                    }
-                    None => {
-                        pending.insert(key, (values, tag));
-                        steps.push_back(Step::Update(key));
-                    }
-                },
-                HlaCommand::Delete { key } => {
-                    pending.remove(&key);
-                    steps.push_back(Step::Command(HlaCommand::Delete { key }));
-                }
-                send @ HlaCommand::Send { .. } => {
-                    interactions += 1;
-                    if interactions <= MAX_PENDING_INTERACTIONS {
-                        steps.push_back(Step::Command(send));
-                    }
-                }
-                other => steps.push_back(Step::Command(other)),
+    /// Reports a failed service: a lost connection ends the session, anything else is counted and logged.
+    fn fail(&mut self, what: &str, failure: Failure) {
+        match failure {
+            Failure::Ending => {}
+            Failure::Refused(error) if error.kind == ExceptionKind::NotConnected => {
+                self.shared.lose(format!("{what}: {error}"))
             }
-        }
-        if interactions > MAX_PENDING_INTERACTIONS {
-            warn!(
-                dropped = interactions - MAX_PENDING_INTERACTIONS,
-                "the RTI is too slow: interactions dropped"
-            );
-        }
-        (steps, pending)
-    }
-
-    /// Reports a failed service: a lost connection ends the session, anything else is logged (the first
-    /// ten, then one in a thousand).
-    fn fail(&mut self, what: &str, error: &RtiError) {
-        if error.kind == ExceptionKind::NotConnected {
-            self.shared.lose(format!("{what}: {error}"));
-            return;
-        }
-        self.failures += 1;
-        if self.failures <= 10 || self.failures.is_multiple_of(1000) {
-            warn!(failures = self.failures, "{what} failed: {error}");
+            Failure::Refused(error) => self.shared.service_failed(what, &error),
         }
     }
 
@@ -731,16 +928,16 @@ impl Worker {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(&registered.object);
-                if let Err(error) = self.rti.delete_object_instance(&registered.object, b"") {
-                    self.fail("Delete Object Instance", &error);
+                if let Err(failure) = self.call(|rti| rti.delete_object_instance(&registered.object, b"")) {
+                    self.fail("Delete Object Instance", failure);
                 }
             }
             HlaCommand::Send { class, values, tag } => {
                 let Some(table) = self.table() else { return };
                 let Some(handle) = table.interaction(class).cloned() else { return };
                 let values = table.parameters_to_handles(class, &values);
-                if let Err(error) = self.rti.send_interaction(&handle, &values, &tag) {
-                    self.fail(&format!("Send Interaction {class}"), &error);
+                if let Err(failure) = self.call(|rti| rti.send_interaction(&handle, &values, &tag)) {
+                    self.fail(&format!("Send Interaction {class}"), failure);
                 }
             }
             HlaCommand::RequestUpdate { object, class } => {
@@ -749,32 +946,59 @@ impl Worker {
                 if attributes.is_empty() {
                     return;
                 }
-                if let Err(error) =
-                    self.rti.request_instance_attribute_value_update(&object, &attributes, b"")
+                if let Err(failure) =
+                    self.call(|rti| rti.request_instance_attribute_value_update(&object, &attributes, b""))
                 {
-                    self.fail("Request Attribute Value Update", &error);
+                    self.fail("Request Attribute Value Update", failure);
                 }
             }
         }
     }
 
     /// Reserves `name`, waiting for the answer of the RTI; false when refused or not answered in time.
-    fn reserve(&mut self, name: &str) -> bool {
+    fn reserve(&mut self, name: &str) -> Result<bool, Failure> {
         // Answers to earlier reservations given up on are stale.
         while self.reservations.try_recv().is_ok() {}
-        if let Err(error) = self.rti.reserve_object_instance_name(name) {
-            debug!(name, "name not reserved: {error}");
-            return false;
+        match self.call(|rti| rti.reserve_object_instance_name(name)) {
+            Ok(()) => {}
+            Err(Failure::Refused(error)) => {
+                debug!(name, "name not reserved: {error}");
+                return Ok(false);
+            }
+            Err(Failure::Ending) => return Err(Failure::Ending),
         }
         let deadline = Instant::now() + self.reservation_timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.reservations.recv_timeout(left) {
-                Ok((answered, success)) if answered == name => return success,
+                Ok((answered, success)) if answered == name => return Ok(success),
                 Ok(_) => continue,
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return false,
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return Ok(false),
             }
         }
+    }
+
+    /// Registers an object, under `name` if the RTI grants it; the object and its name.
+    fn register_object(
+        &mut self,
+        class: &ObjectClassHandle,
+        name: &str,
+    ) -> Result<(ObjectInstanceHandle, String), Failure> {
+        let reserved = self.reserve(name)?;
+        // A name reserved earlier by this federate (an object deleted and heard again) can be used
+        // without a new reservation.
+        match self.call(|rti| rti.register_object_instance_with_name(class, name)) {
+            Ok(object) => return Ok((object, name.to_owned())),
+            Err(Failure::Refused(error)) => {
+                if reserved {
+                    debug!(name, "registration with the reserved name failed: {error}");
+                }
+            }
+            Err(Failure::Ending) => return Err(Failure::Ending),
+        }
+        let object = self.call(|rti| rti.register_object_instance(class))?;
+        let given = self.call(|rti| rti.get_object_instance_name(&object))?;
+        Ok((object, given))
     }
 
     fn register(
@@ -789,26 +1013,13 @@ impl Worker {
             self.report_failure(key, format!("the FOM has no class {}", class.name()));
             return;
         };
-        let reserved = self.reserve(name);
-        // A name reserved earlier by this federate (an object deleted and heard again) can be used
-        // without a new reservation.
-        let registered = match self.rti.register_object_instance_with_name(&class_handle, name) {
-            Ok(object) => Ok((object, name.to_owned())),
-            Err(error) => {
-                if reserved {
-                    debug!(name, "registration with the reserved name failed: {error}");
-                }
-                self.rti.register_object_instance(&class_handle).and_then(|object| {
-                    let given = self.rti.get_object_instance_name(&object)?;
-                    Ok((object, given))
-                })
-            }
-        };
-        let (object, given) = match registered {
+        let (object, given) = match self.register_object(&class_handle, name) {
             Ok(registered) => registered,
-            Err(error) => {
-                self.fail(&format!("Register Object Instance {name}"), &error);
-                self.report_failure(key, error.to_string());
+            Err(failure) => {
+                if let Failure::Refused(error) = &failure {
+                    self.report_failure(key, error.to_string());
+                }
+                self.fail(&format!("Register Object Instance {name}"), failure);
                 return;
             }
         };
@@ -830,8 +1041,8 @@ impl Worker {
             return;
         }
         let object = registered.object.clone();
-        if let Err(error) = self.rti.update_attribute_values(&object, &handles, tag) {
-            self.fail("Update Attribute Values", &error);
+        if let Err(failure) = self.call(|rti| rti.update_attribute_values(&object, &handles, tag)) {
+            self.fail("Update Attribute Values", failure);
         }
     }
 }

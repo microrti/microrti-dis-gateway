@@ -167,3 +167,29 @@ async fn federation_entities_that_exist_before_the_gateway_joins_reach_dis() {
     harness.stop().await;
     drop(federate);
 }
+
+/// What the README says under "Limits": the classes above the leaves stand in for those the gateway lacks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dis_entity_without_a_leaf_class_is_registered_in_a_class_above() {
+    let harness = Harness::start(|_| {}).await;
+    let federate = harness.federate();
+    for (number, (kind, domain, expected)) in [
+        (0, 0, ObjectClass::PhysicalEntity),
+        (4, 1, ObjectClass::PhysicalEntity),
+        (10, 1, ObjectClass::PhysicalEntity),
+        (1, 0, ObjectClass::Platform),
+        (1, 6, ObjectClass::Platform),
+        (1, 2, ObjectClass::Aircraft),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = EntityId::new(2, 1, 1 + number as u16);
+        let mut state = ground_vehicle(id);
+        (state.entity_type.kind, state.entity_type.domain) = (kind, domain);
+        harness.send(&Body::EntityState(state), 7).await;
+        let (_, class) = federate.discovered(&format!("dis.2.1.{}", id.number)).expect("discovered");
+        assert_eq!(class, expected, "kind {kind}, domain {domain}");
+    }
+    harness.stop().await;
+}

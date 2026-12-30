@@ -8,7 +8,7 @@ use microrti_dis_gateway::rpr::datatypes::{EventIdentifier, WorldLocation};
 use microrti_dis_gateway::rpr::encoding::RtiObjectId;
 use microrti_dis_gateway::rpr::{InteractionClass, MunitionDetonation, ObjectClass, WeaponFire};
 
-use crate::common::{Harness, ground_vehicle};
+use crate::common::{Harness, encode, ground_vehicle};
 use crate::entities::aircraft;
 
 fn descriptor() -> MunitionDescriptor {
@@ -146,5 +146,53 @@ async fn federation_fire_and_detonation_reach_dis_with_entity_identifiers() {
     assert_eq!(sent.event, EntityId::new(5, 6, 12));
     assert_eq!(sent.target, EntityId::new(8, 8, 8));
     assert_eq!(sent.result, 5);
+    harness.stop().await;
+}
+
+/// What the README says under "Limits": the PDU status of DIS 7, which tells an expendable (1 in bits 4 and
+/// 5) and another explosion (2) from a munition (0), is not read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fires_and_detonations_of_expendables_and_explosions_cross_as_those_of_munitions() {
+    let harness = Harness::start(|_| {}).await;
+    let federate = harness.federate();
+    let shooter = EntityId::new(1, 2, 3);
+    harness.send(&Body::EntityState(ground_vehicle(shooter)), 7).await;
+    federate.discovered("dis.1.2.3").expect("the shooter is in the federation");
+    let fire = Fire {
+        firing: shooter,
+        target: EntityId::NONE,
+        munition: EntityId::NONE,
+        event: EntityId::new(1, 2, 40),
+        fire_mission_index: 0,
+        location: Vec3f64::new(4_006_740.0, -3_362_050.0, 3_637_870.0),
+        descriptor: descriptor(),
+        velocity: Vec3f32::new(0.0, 30.0, 0.0),
+        range: 0.0,
+    };
+    let mut flare = encode(&Body::Fire(fire), 7, 1);
+    flare[10] = 1 << 4;
+    harness.send_raw(&flare).await;
+    let (interaction, _) =
+        WeaponFire::decode(&federate.received(InteractionClass::WeaponFire).expect("WeaponFire"));
+    assert_eq!(interaction.event_identifier.count, 40);
+    for (count, indicator) in [(41, 1u8), (42, 2)] {
+        let detonation = Detonation {
+            firing: shooter,
+            target: EntityId::NONE,
+            munition: EntityId::NONE,
+            event: EntityId::new(1, 2, count),
+            velocity: Vec3f32::new(0.0, 0.0, 0.0),
+            location: Vec3f64::new(4_006_750.0, -3_362_050.0, 3_637_870.0),
+            descriptor: descriptor(),
+            relative_location: Vec3f32::new(0.0, 0.0, 0.0),
+            result: 0,
+            variable_parameters: Vec::new(),
+        };
+        let mut octets = encode(&Body::Detonation(detonation), 7, 1);
+        octets[10] = indicator << 4;
+        harness.send_raw(&octets).await;
+        let values = federate.received(InteractionClass::MunitionDetonation).expect("MunitionDetonation");
+        assert_eq!(MunitionDetonation::decode(&values).0.event_identifier.count, count);
+    }
     harness.stop().await;
 }

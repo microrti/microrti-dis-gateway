@@ -1,9 +1,10 @@
 //! The gateway against the `microrti` server over the Federate Protocol (TCP), as it is deployed.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use microrti::{RtiServer, ServerSettings, TransportKind};
-use microrti_client::{CallbackFn, CallbackModel, RtiAmbassador, RtiConfiguration};
+use microrti::{RtiServer, RunningServer, ServerSettings, TransportKind};
+use microrti_client::{Callback, CallbackFn, CallbackModel, RtiAmbassador, RtiConfiguration};
 use microrti_dis_gateway::app::AmbassadorFactory;
 use microrti_dis_gateway::dis::appearance::DEACTIVATED;
 use microrti_dis_gateway::dis::pdu::Body;
@@ -154,5 +155,93 @@ async fn the_gateway_joins_the_next_rti_when_the_first_one_is_gone() {
     tokio::task::block_in_place(|| {
         drop(federate);
         drop(next);
+    });
+}
+
+/// A server whose lost federates leave after a second, the relay the gateway goes through, and the gateway.
+async fn gateway_behind_a_relay(give_up: bool) -> (RunningServer, String, Relay, Harness) {
+    let mut settings = ServerSettings::loopback(&[TransportKind::Tcp]);
+    if give_up {
+        settings.rti_timeout_purge = Duration::from_secs(1);
+    }
+    let server = tokio::task::block_in_place(|| RtiServer::start(settings)).expect("start the RTI server");
+    let address = server.local_endpoint(TransportKind::Tcp).expect("a TCP listener");
+    let relay = Relay::start(&address).await;
+    let rti_address = relay.address.clone();
+    let harness = Harness::start_with(Arc::new(RtiAmbassador::new), None, move |config| {
+        config.hla.rti = rti_address;
+        if give_up {
+            config.hla.settings = vec!["FED_TIMEOUT_RECONNECT=1".to_owned()];
+        }
+        config.hla.reconnect_interval = 0.1;
+        config.timing.entity_timeout = 600.0;
+    })
+    .await;
+    (server, address, relay, harness)
+}
+
+/// The connection breaks before the announcement: the session resumes, and the announcement comes with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_point_announced_while_the_connection_is_cut_is_achieved_when_it_comes_back() {
+    let (server, address, relay, harness) = gateway_behind_a_relay(false).await;
+    let direct = RtiConfiguration::new().with_rti_address(address.clone());
+    let federate = TestFederate::join_with(RtiAmbassador::new(), &harness.federation, Some(&direct));
+    harness.send(&Body::EntityState(ground_vehicle(EntityId::new(7, 8, 1))), 7).await;
+    federate.discovered("dis.7.8.1").expect("discovered");
+    relay.lead_to(None);
+    federate.register_point("ReadyToRun");
+    federate.call(|rti| rti.synchronization_point_achieved("ReadyToRun", true));
+    assert_eq!(harness.counters.snapshot().points_achieved, 0, "the gateway cannot be reached");
+    relay.lead_to(Some(&address));
+    assert_eq!(federate.synchronized("ReadyToRun"), Some(0));
+    let stats = harness.stop().await;
+    assert_eq!(stats.registered, 1, "the session was resumed");
+    tokio::task::block_in_place(|| {
+        drop(federate);
+        drop(server);
+    });
+}
+
+/// The session is lost while the federation waits for another federate: the gateway leaves the
+/// synchronization set, comes back, and is announced the same point again (4.16).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_point_still_pending_when_the_gateway_joins_again_is_achieved_again() {
+    let (server, address, relay, harness) = gateway_behind_a_relay(true).await;
+    let direct = RtiConfiguration::new().with_rti_address(address.clone());
+    let federate = TestFederate::join_with(RtiAmbassador::new(), &harness.federation, Some(&direct));
+    harness.send(&Body::EntityState(ground_vehicle(EntityId::new(7, 8, 2))), 7).await;
+    let (object, _) = federate.discovered("dis.7.8.2").expect("discovered");
+    federate.register_point("ReadyToRun");
+    harness.counted("the point is achieved", |stats| stats.points_achieved == 1).await;
+    relay.lead_to(None);
+    federate
+        .wait_for(|callback| match callback {
+            Callback::RemoveObjectInstance { object_instance, .. } if *object_instance == object => Some(()),
+            _ => None,
+        })
+        .expect("the RTI gives the gateway up, its objects with it");
+    relay.lead_to(Some(&address));
+    harness.counted("the point is achieved again", |stats| stats.points_achieved == 2).await;
+    federate.call(|rti| rti.synchronization_point_achieved("ReadyToRun", true));
+    // The RTI sends the callbacks of a federate in order: the entity may be there before the point.
+    let mut again = (false, false);
+    federate
+        .wait_for(|callback| {
+            match callback {
+                Callback::FederationSynchronized { failed_to_sync_set, .. } => {
+                    again.0 = failed_to_sync_set.is_empty()
+                }
+                Callback::DiscoverObjectInstance { object_instance_name, .. } => {
+                    again.1 = object_instance_name == "dis.7.8.2"
+                }
+                _ => {}
+            }
+            (again == (true, true)).then_some(())
+        })
+        .expect("the federation is synchronized, the DIS entity registered again");
+    harness.stop().await;
+    tokio::task::block_in_place(|| {
+        drop(federate);
+        drop(server);
     });
 }
