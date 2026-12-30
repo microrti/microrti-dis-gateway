@@ -9,8 +9,10 @@ versions of MicroRTI, whose published crates it uses (`microrti-client` and `mic
 
 ### Added
 
-- `rpr::v3`: the names and the datatypes of the RPR FOM 3.0. The gateway does not run on that version yet, and
-  still refuses it.
+- `rpr::v3`: the names, the datatypes and the user-supplied tag of the RPR FOM 3.0. The gateway does not run on
+  that version yet, and still refuses it.
+- `dis::timestamp`: the dates that the RPR FOM 3.0 wants where DIS has a time past the hour, chosen simulator by
+  simulator, and the way back.
 
 ### Changed
 

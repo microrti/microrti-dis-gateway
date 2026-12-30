@@ -14,6 +14,7 @@ mod radio;
 mod reference;
 mod rpr_fom;
 mod rpr_fom_3;
+mod rpr_time;
 mod server;
 mod warfare;
 mod wire;

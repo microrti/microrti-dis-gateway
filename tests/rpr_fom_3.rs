@@ -266,6 +266,7 @@ fn every_datatype_has_the_octets_of_the_vectors() {
     check.value("variable_parameters.none", "VariableParameterVariantStructArray", Vec::<HLAoctet>::new());
 
     let left: Vec<&str> = check.left.keys().copied().collect();
+    // The tags are checked with the dates (`rpr_time.rs`).
     assert_eq!(left, ["tag.absolute", "tag.relative"], "vectors no value was checked against");
 }
 
