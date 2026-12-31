@@ -261,6 +261,12 @@ pub enum HlaEvent {
         /// The attributes asked for.
         attributes: Vec<AttributeName>,
     },
+    /// A gateway produced this object, or an interaction (`None`): told by the type of its federate on the RPR
+    /// FOM 3.0.
+    OtherGateway {
+        /// The object, when it is one.
+        object: Option<ObjectInstanceHandle>,
+    },
 }
 
 /// What the core produces.
@@ -1166,6 +1172,7 @@ impl Bridge {
                 object.registered = false;
             }
             HlaEvent::Discovered { object, class, name } => self.discovered(object, class, name),
+            HlaEvent::OtherGateway { object } => self.other_gateway(object.as_ref()),
             HlaEvent::Reflected { object, values, tag } => self.reflected(object, values, &tag, at),
             HlaEvent::Removed { object } => {
                 if self.hla_objects.contains_key(&object) {
@@ -1194,6 +1201,20 @@ impl Bridge {
         }
         object.object = Some(handle.clone());
         self.dis_by_object.insert(handle, dis);
+    }
+
+    /// What a gateway produced, known by its federate type (RPR FOM 3.0): never sent to DIS.
+    fn other_gateway(&mut self, object: Option<&ObjectInstanceHandle>) {
+        let Some(handle) = object else {
+            self.stats.from_other_gateways += 1;
+            return;
+        };
+        let Some(object) = self.hla_objects.get_mut(handle) else { return };
+        if !object.from_gateway {
+            debug!(name = object.name, "federation object of a gateway: not sent to DIS");
+            self.stats.from_other_gateways += 1;
+            object.from_gateway = true;
+        }
     }
 
     fn discovered(&mut self, object: ObjectInstanceHandle, class: ObjectClass, name: String) {

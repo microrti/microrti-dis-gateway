@@ -24,6 +24,9 @@ pub struct FederateStats {
     pub interactions_dropped: u64,
     /// Services the RTI refused, whose effect is lost.
     pub failed_services: u64,
+    /// What was held until the type of its producer was known, and then dropped: on the RPR FOM 3.0 nothing of a
+    /// federate goes to DIS before it is known not to be a gateway.
+    pub held_dropped: u64,
 }
 
 impl fmt::Display for FederateStats {
@@ -31,7 +34,8 @@ impl fmt::Display for FederateStats {
         write!(
             f,
             "RTI: synchronization points achieved {}, saves declined {}, restorations declined {}, joins \
-             deferred {}, commands deferred {}, interactions dropped {}, services failed {}",
+             deferred {}, commands deferred {}, interactions dropped {}, services failed {}, held for an unknown \
+             producer and dropped {}",
             self.points_achieved,
             self.saves_declined,
             self.restorations_declined,
@@ -39,6 +43,7 @@ impl fmt::Display for FederateStats {
             self.deferred,
             self.interactions_dropped,
             self.failed_services,
+            self.held_dropped,
         )
     }
 }
@@ -53,6 +58,7 @@ struct Counts {
     deferred: AtomicU64,
     interactions_dropped: AtomicU64,
     failed_services: AtomicU64,
+    held_dropped: AtomicU64,
 }
 
 /// The live counters behind [`FederateStats`]: a handle that can be cloned and read while the gateway runs.
@@ -73,6 +79,7 @@ impl FederateCounters {
             deferred: read(&counts.deferred),
             interactions_dropped: read(&counts.interactions_dropped),
             failed_services: read(&counts.failed_services),
+            held_dropped: read(&counts.held_dropped),
         }
     }
 
@@ -104,6 +111,10 @@ impl FederateCounters {
     /// Counts a failed service; how many there are now.
     pub(super) fn service_failed(&self) -> u64 {
         self.0.failed_services.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub(super) fn held_dropped(&self, how_many: u64) {
+        self.0.held_dropped.fetch_add(how_many, Ordering::SeqCst);
     }
 
     /// Counts a command handed over.

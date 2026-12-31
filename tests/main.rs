@@ -10,6 +10,7 @@ mod entities;
 mod entities_3;
 mod fom_version;
 mod lifecycle;
+mod loops_3;
 mod open_dis;
 mod parameters_3;
 mod radio;

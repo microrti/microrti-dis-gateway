@@ -30,11 +30,9 @@ use microrti_dis_gateway::rpr::{
 };
 use microrti_encoding::Encode;
 
-use microrti_client::embedded::{EmbeddedRti, RtiConfig};
-
-use crate::common::{Harness, ground_vehicle, unique};
+use crate::common::{Harness, TestFederate, ground_vehicle};
 use crate::entities::aircraft;
-use crate::fom_version::refusal;
+use crate::fom_version::values_3;
 
 /// The directories of the modules of each version.
 const VERSION_2: &str = "MICRORTI_RPR_FOM_DIR";
@@ -663,9 +661,22 @@ async fn the_gateway_runs_on_the_rpr_fom_modules() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the RPR FOM 3.0 modules: set MICRORTI_RPR_FOM_3_DIR, run with --ignored"]
-async fn the_gateway_refuses_the_rpr_fom_3_modules() {
+async fn the_gateway_runs_on_the_rpr_fom_3_modules() {
     let files: Vec<String> = modules_in(VERSION_3).iter().map(|path| path.display().to_string()).collect();
-    let embedded = EmbeddedRti::new(RtiConfig::default());
-    let reason = refusal(&embedded, &unique("rpr3"), files, true).await;
-    assert!(reason.contains("RPR FOM 3.0") && reason.contains("Fire.WeaponFire"), "{reason}");
+    let harness = Harness::start(|config| config.hla.fom_modules = files).await;
+    let embedded = harness.embedded.clone().expect("embedded");
+    // The test federate fails if any class, attribute or parameter the gateway uses is missing.
+    let federate = TestFederate::join_as(embedded.ambassador(), &harness.federation, RprVersion::V3, "test");
+    let state = ground_vehicle(EntityId::new(10, 20, 30));
+    harness.send(&Body::EntityState(state), 7).await;
+    let (object, class) = federate.discovered("dis.10.20.30").expect("discovered");
+    assert_eq!(class, ObjectClass::GroundVehicle);
+    federate.reflected_with(&object, class, attr::SPATIAL).expect("reflected");
+    let (class, values) = values_3(&ground_vehicle(EntityId::new(5, 6, 7)));
+    federate.register(class, &values);
+    harness
+        .receive(|pdu, _| matches!(&pdu.body, Body::EntityState(s) if s.entity_id == EntityId::new(5, 6, 7)))
+        .await
+        .expect("the federation entity reaches DIS");
+    harness.stop().await;
 }

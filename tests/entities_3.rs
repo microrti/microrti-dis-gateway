@@ -451,7 +451,7 @@ fn damaged_entities_never_stop_the_core() {
     assert!(registered > 500 && sent > 500, "{registered} registered, {sent} sent to DIS");
 }
 
-fn transmitter(entity_id: EntityId) -> Transmitter {
+pub fn transmitter(entity_id: EntityId) -> Transmitter {
     Transmitter { entity_id, radio_number: 1, frequency: 121_500_000, ..Transmitter::default() }
 }
 

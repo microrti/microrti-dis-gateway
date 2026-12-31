@@ -7,6 +7,7 @@
 //! reconnection is off); the DIS objects are then registered again. The gateway leaves and joins again in
 //! the same way when the federation execution went through a restoration, which it does not support.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -23,7 +24,6 @@ use crate::bridge::{Bridge, BridgeConfig, Moment, Output, Stats};
 use crate::config::{Config, seconds};
 use crate::hla::{EventSender, Federate, FederateCounters, FromHla, JoinOptions, fom_module};
 use crate::net::describe;
-use crate::rpr::RprVersion;
 
 /// Makes the RTI ambassador of each connection: [`RtiAmbassador::new`] for a networked RTI, an
 /// embedded RTI's ambassador in tests.
@@ -32,6 +32,17 @@ pub type AmbassadorFactory = Arc<dyn Fn() -> RtiAmbassador + Send + Sync>;
 /// The factory of networked RTI ambassadors.
 pub fn network_ambassadors() -> AmbassadorFactory {
     Arc::new(RtiAmbassador::new)
+}
+
+/// The federate types whose objects and interactions of the RPR FOM 3.0 are not sent to DIS: none when all of them
+/// are to be relayed, or nothing goes to DIS anyway.
+fn gateway_federate_types(config: &Config) -> BTreeSet<String> {
+    let translate = &config.translate;
+    if translate.relay_other_gateways || !translate.hla_to_dis {
+        return BTreeSet::new();
+    }
+    let own = [config.hla.federate_type.clone()];
+    translate.gateway_federate_types.iter().cloned().chain(own).collect()
 }
 
 /// How the federate connects and joins, from the configuration.
@@ -57,6 +68,7 @@ pub fn join_options(config: &Config) -> JoinOptions {
         create: hla.create_federation,
         name_reservation_timeout: seconds(hla.name_reservation_timeout),
         call_timeout: seconds(hla.call_timeout),
+        gateway_federate_types: gateway_federate_types(config),
     }
 }
 
@@ -127,7 +139,7 @@ impl Gateway {
             "gateway started"
         );
         let mut bridge = Bridge::new(BridgeConfig::from_config(&config));
-        bridge.hla_connected(RprVersion::V2, Moment::current());
+        bridge.hla_connected(federate.version(), Moment::current());
         Ok(Gateway {
             destinations: endpoint.destinations.clone(),
             config,
@@ -216,9 +228,10 @@ impl Gateway {
                         match task.await {
                             Ok(Ok(federate)) => {
                                 info!("joined the federation again");
+                                let version = federate.version();
                                 self.federate = Some(federate);
                                 self.incoming = incoming;
-                                self.bridge.hla_connected(RprVersion::V2, Moment::current());
+                                self.bridge.hla_connected(version, Moment::current());
                             }
                             Ok(Err(error)) => {
                                 warn!("cannot join the federation again: {error:#}");

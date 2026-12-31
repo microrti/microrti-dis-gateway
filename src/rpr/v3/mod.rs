@@ -10,7 +10,7 @@
 //! * [`tag`]: the user-supplied tag, which gives a date.
 //!
 //! The two versions share the names of classes and attributes but not their octets: a federation execution
-//! uses one or the other, and the gateway does not run on version 3.0 yet.
+//! uses one or the other, which the gateway takes from the FOM of the federation execution it joins.
 
 pub mod appearance;
 pub mod datatypes;

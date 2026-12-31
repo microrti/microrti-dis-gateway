@@ -201,6 +201,10 @@ pub struct TranslateConfig {
     /// a second gateway on the same DIS network would send everything back. On only when every gateway of
     /// the federation serves a DIS network of its own (relaying between DIS sites).
     pub relay_other_gateways: bool,
+    /// The federate types of the gateways on the RPR FOM 3.0, whose user-supplied tag marks nothing: what a
+    /// federate of one of these types produces is not sent to DIS. The type of this gateway, `hla.federate_type`,
+    /// counts as one of them.
+    pub gateway_federate_types: Vec<String>,
 }
 
 impl Default for TranslateConfig {
@@ -212,6 +216,7 @@ impl Default for TranslateConfig {
             warfare: true,
             radio: true,
             relay_other_gateways: false,
+            gateway_federate_types: vec!["microrti-dis-gateway".to_owned()],
         }
     }
 }

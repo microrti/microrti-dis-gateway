@@ -18,6 +18,7 @@
 
 mod backlog;
 mod counters;
+mod producers;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,16 +34,23 @@ use microrti_client::{
     ObjectInstanceHandle, ParameterHandle, ParameterHandleValueMap, ResignAction, RtiAmbassador,
     RtiConfiguration, RtiError, WeakRtiAmbassador,
 };
+use microrti_encoding::HLAoctet;
 use tracing::{debug, info, warn};
 
 use backlog::Backlog;
 pub use counters::{FederateCounters, FederateStats};
+use producers::{Producers, Release};
 
 use crate::bridge::{HlaCommand, HlaEvent, ObjectKey};
+use crate::rpr::encoding::from_bytes;
 use crate::rpr::names::{RPR_FOM_3_ATTRIBUTE, RPR_FOM_3_INTERACTION, attributes_of};
 use crate::rpr::{
     AttributeName, AttributeValues, InteractionClass, ObjectClass, ParameterValues, RprVersion, attr,
 };
+
+/// The class of the Management Object Model that says the type of each federate, and its two attributes.
+const MOM_FEDERATE: &str = "HLAobjectRoot.HLAmanager.HLAfederate";
+const MOM_FEDERATE_ATTRIBUTES: [&str; 2] = ["HLAfederateHandle", "HLAfederateType"];
 
 /// What the federate tells the gateway's loop.
 #[derive(Clone, Debug, PartialEq)]
@@ -122,14 +130,16 @@ impl HandleTable {
         for class in [ObjectClass::BaseEntity, ObjectClass::PhysicalEntity] {
             if !self.classes.contains_key(&class) {
                 bail!(
-                    "the FOM has no object class {}: give the gateway the RPR FOM 2.0 modules",
+                    "the FOM has no object class {}: give the gateway the modules of the RPR FOM, 2.0 or 3.0",
                     class.name()
                 );
             }
         }
         for attribute in [attr::ENTITY_TYPE, attr::ENTITY_IDENTIFIER, attr::SPATIAL] {
             if !self.attributes.contains_key(&(ObjectClass::BaseEntity, attribute)) {
-                bail!("the FOM has no attribute {attribute}: give the gateway the RPR FOM 2.0 modules");
+                bail!(
+                    "the FOM has no attribute {attribute}: give the gateway the modules of the RPR FOM, 2.0 or 3.0"
+                );
             }
         }
         Ok(())
@@ -219,25 +229,14 @@ impl HandleTable {
     }
 }
 
-/// Refuses a federation execution on the RPR FOM 3.0: it has the names the gateway cannot work without, but
-/// not their datatypes, so that every federate would read wrong values.
-fn refuse_rpr_fom_3(rti: &RtiAmbassador, federation: &str) -> Result<()> {
+/// The version of the RPR FOM of the joined federation execution: 3.0 when it has a name that only 3.0 has.
+fn rpr_fom_version(rti: &RtiAmbassador) -> RprVersion {
     let (class, attribute) = RPR_FOM_3_ATTRIBUTE;
-    let found = if rti.get_interaction_class_handle(RPR_FOM_3_INTERACTION).is_ok() {
-        RPR_FOM_3_INTERACTION.to_owned()
-    } else if rti
-        .get_object_class_handle(&class.name())
-        .is_ok_and(|handle| rti.get_attribute_handle(&handle, attribute).is_ok())
-    {
-        format!("{}.{attribute}", class.name())
-    } else {
-        return Ok(());
-    };
-    bail!(
-        "federation execution {federation} uses the RPR FOM 3.0 (it has {found}); this gateway supports the \
-         RPR FOM 2.0 only, whose datatypes differ: name the modules of version 2.0 in hla.fom_modules (--fom) \
-         and join a federation execution created with them"
-    )
+    let has_3 = rti.get_interaction_class_handle(RPR_FOM_3_INTERACTION).is_ok()
+        || rti
+            .get_object_class_handle(&class.name())
+            .is_ok_and(|handle| rti.get_attribute_handle(&handle, attribute).is_ok());
+    if has_3 { RprVersion::V3 } else { RprVersion::V2 }
 }
 
 /// How to connect and join.
@@ -261,6 +260,9 @@ pub struct JoinOptions {
     pub name_reservation_timeout: Duration,
     /// How long a service may wait for the RTI.
     pub call_timeout: Duration,
+    /// On the RPR FOM 3.0, the federate types whose objects and interactions never go to DIS, because a gateway
+    /// brought them from there. Empty: all goes.
+    pub gateway_federate_types: BTreeSet<String>,
 }
 
 /// A FOM module named in the configuration: a URL (`file:`, `http:`, `https:`) or a file path.
@@ -295,6 +297,10 @@ struct Shared {
     table: OnceLock<HandleTable>,
     own: OnceLock<microrti_client::FederateHandle>,
     events: EventSender,
+    /// The version of the RPR FOM of the federation execution.
+    version: OnceLock<RprVersion>,
+    /// Who produced what, when it matters.
+    gate: OnceLock<Gate>,
     /// Classes of the objects discovered.
     discovered: Mutex<BTreeMap<ObjectInstanceHandle, ObjectClass>>,
     /// Classes of the objects this federate registered.
@@ -313,6 +319,16 @@ struct Shared {
 }
 
 impl Shared {
+    /// Hands on what the gate releases, and counts what it drops.
+    fn release(&self, release: Release) {
+        if release.dropped > 0 {
+            self.counters.held_dropped(release.dropped);
+        }
+        for event in release.events {
+            self.send(event);
+        }
+    }
+
     fn send(&self, event: HlaEvent) {
         // The loop only goes away when the gateway is ending: nobody is left to tell.
         let _ = self.events.send(FromHla::Event(event));
@@ -343,6 +359,54 @@ impl Shared {
         let failures = self.counters.service_failed();
         if failures <= 10 || failures.is_multiple_of(1000) {
             warn!(failures, "{what} failed: {error}");
+        }
+    }
+
+    /// Takes in a callback about the instances of the Management Object Model; whether it was one.
+    fn management(&self, gate: &Gate, callback: &Callback) -> bool {
+        let mut federates = gate.federates.lock().unwrap_or_else(PoisonError::into_inner);
+        match callback {
+            Callback::DiscoverObjectInstance { object_instance, object_class, .. }
+                if *object_class == gate.class =>
+            {
+                federates.insert(object_instance.clone(), (None, None));
+                // A federate says its type when asked: each is, whether it joined before the gateway or after.
+                if let Some(rti) = self.rti.upgrade()
+                    && let Err(error) =
+                        rti.request_instance_attribute_value_update(object_instance, &gate.attributes(), b"")
+                {
+                    self.service_failed("Request Attribute Value Update of a federate", &error);
+                }
+                true
+            }
+            Callback::ReflectAttributeValues { object_instance, attribute_values, .. }
+            | Callback::ReflectAttributeValuesWithTime { object_instance, attribute_values, .. } => {
+                let Some((handle, federate_type)) = federates.get_mut(object_instance) else { return false };
+                if let Some(octets) = attribute_values.get(&gate.handle)
+                    && let Ok(encoded) = from_bytes::<Vec<HLAoctet>>(octets)
+                {
+                    let encoded: Vec<u8> = encoded.iter().map(|octet| octet.0).collect();
+                    *handle = Some(FederateHandle::from_encoded(encoded));
+                }
+                if let Some(octets) = attribute_values.get(&gate.federate_type)
+                    && let Ok(value) = from_bytes::<String>(octets)
+                {
+                    *federate_type = Some(value);
+                }
+                if let (Some(handle), Some(federate_type)) = (handle.clone(), federate_type.as_deref()) {
+                    self.release(gate.producers().learned(handle, federate_type, Instant::now()));
+                }
+                true
+            }
+            Callback::RemoveObjectInstance { object_instance, .. }
+            | Callback::RemoveObjectInstanceWithTime { object_instance, .. } => {
+                let Some((handle, _)) = federates.remove(object_instance) else { return false };
+                if let Some(handle) = handle {
+                    self.release(gate.producers().left(&handle));
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -434,13 +498,22 @@ impl Shared {
             return;
         }
         let Some(table) = self.table.get() else { return };
+        let gate = self.gate.get();
+        if let Some(gate) = gate
+            && self.management(gate, &callback)
+        {
+            return;
+        }
         let class_in = |map: &Mutex<BTreeMap<ObjectInstanceHandle, ObjectClass>>,
                         object: &ObjectInstanceHandle| {
             map.lock().unwrap_or_else(PoisonError::into_inner).get(object).copied()
         };
         match callback {
             Callback::DiscoverObjectInstance {
-                object_instance, object_class, object_instance_name, ..
+                object_instance,
+                object_class,
+                object_instance_name,
+                producing_federate,
             } => {
                 let Some(class) = table.class_of(&object_class) else { return };
                 self.discovered
@@ -448,10 +521,13 @@ impl Shared {
                     .unwrap_or_else(PoisonError::into_inner)
                     .insert(object_instance.clone(), class);
                 self.send(HlaEvent::Discovered {
-                    object: object_instance,
+                    object: object_instance.clone(),
                     class,
                     name: object_instance_name,
                 });
+                if let Some(gate) = gate {
+                    self.release(gate.producers().discovered(&object_instance, &producing_federate));
+                }
             }
             Callback::ReflectAttributeValues {
                 object_instance,
@@ -473,11 +549,22 @@ impl Shared {
                 let class = class_in(&self.discovered, &object_instance);
                 let Some(class) = class else { return };
                 let values = table.to_names(class, &attribute_values);
-                self.send(HlaEvent::Reflected { object: object_instance, values, tag: user_supplied_tag });
+                let Some(gate) = gate else {
+                    let event =
+                        HlaEvent::Reflected { object: object_instance, values, tag: user_supplied_tag };
+                    return self.send(event);
+                };
+                let now = Instant::now();
+                let mut producers = gate.producers();
+                let tag = user_supplied_tag;
+                self.release(producers.reflected(&producing_federate, object_instance, values, tag, now));
             }
             Callback::RemoveObjectInstance { object_instance, .. }
             | Callback::RemoveObjectInstanceWithTime { object_instance, .. } => {
                 self.discovered.lock().unwrap_or_else(PoisonError::into_inner).remove(&object_instance);
+                if let Some(gate) = gate {
+                    self.release(gate.producers().removed(&object_instance));
+                }
                 self.send(HlaEvent::Removed { object: object_instance });
             }
             Callback::ReceiveInteraction {
@@ -499,7 +586,13 @@ impl Shared {
                 }
                 let Some(class) = table.interaction_of(&interaction_class) else { return };
                 let values = table.parameters_to_names(class, &parameter_values);
-                self.send(HlaEvent::Received { class, values, tag: user_supplied_tag });
+                let tag = user_supplied_tag;
+                let Some(gate) = gate else {
+                    return self.send(HlaEvent::Received { class, values, tag });
+                };
+                let now = Instant::now();
+                let mut producers = gate.producers();
+                self.release(producers.received(&producing_federate, class, values, tag, now));
             }
             Callback::ProvideAttributeValueUpdate { object_instance, attributes, .. } => {
                 let class = class_in(&self.registered, &object_instance);
@@ -529,6 +622,45 @@ impl Shared {
             }
             _ => {}
         }
+    }
+}
+
+/// The handle and the type an instance of `HLAfederate` has said.
+type FederateSaid = (Option<FederateHandle>, Option<String>);
+
+/// What the federate keeps to tell the gateways from the other federates: the instances of the Management Object
+/// Model that say their types, and what waits for them.
+struct Gate {
+    class: ObjectClassHandle,
+    handle: AttributeHandle,
+    federate_type: AttributeHandle,
+    /// What each instance has said so far.
+    federates: Mutex<BTreeMap<ObjectInstanceHandle, FederateSaid>>,
+    producers: Mutex<Producers>,
+}
+
+impl Gate {
+    fn resolve(rti: &RtiAmbassador, gateway_types: BTreeSet<String>) -> Result<Gate> {
+        let context = "cannot read the Management Object Model";
+        let class = rti.get_object_class_handle(MOM_FEDERATE).context(context)?;
+        let [handle, federate_type] = MOM_FEDERATE_ATTRIBUTES;
+        let handle = rti.get_attribute_handle(&class, handle).context(context)?;
+        let federate_type = rti.get_attribute_handle(&class, federate_type).context(context)?;
+        Ok(Gate {
+            class,
+            handle,
+            federate_type,
+            federates: Mutex::new(BTreeMap::new()),
+            producers: Mutex::new(Producers::new(gateway_types)),
+        })
+    }
+
+    fn attributes(&self) -> AttributeHandleSet {
+        [self.handle.clone(), self.federate_type.clone()].into_iter().collect()
+    }
+
+    fn producers(&self) -> std::sync::MutexGuard<'_, Producers> {
+        self.producers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -568,6 +700,8 @@ impl Federate {
             table: OnceLock::new(),
             own: OnceLock::new(),
             events,
+            version: OnceLock::new(),
+            gate: OnceLock::new(),
             discovered: Mutex::new(BTreeMap::new()),
             registered: Mutex::new(BTreeMap::new()),
             reservations: Mutex::new(reservation_sender),
@@ -702,25 +836,39 @@ impl Federate {
                 )
             })?;
         let _ = shared.own.set(joined.federate_handle);
-        refuse_rpr_fom_3(rti, &options.federation)?;
-        let version = RprVersion::V2;
+        let version = rpr_fom_version(rti);
+        let _ = shared.version.set(version);
         let table = HandleTable::resolve(rti, version);
         table.check_essentials()?;
         if !table.missing.is_empty() {
-            warn!(missing = ?table.missing, "the FOM lacks parts of the RPR FOM 2.0: they are not translated");
+            warn!(missing = ?table.missing, "the FOM lacks parts of the {version}: they are not translated");
         }
         // Before subscribing: the RTI discovers the objects that exist already as soon as the subscription
         // is made, on the callback thread, and the callbacks need the table.
         let _ = shared.table.set(table);
         let Some(table) = shared.table.get() else { bail!("the handle table is not set") };
+        // Before the RPR classes, so that the types of the federates there already tend to be known when their
+        // objects are discovered; what comes first is held.
+        if version == RprVersion::V3 && !options.gateway_federate_types.is_empty() {
+            let gate = Gate::resolve(rti, options.gateway_federate_types.clone())?;
+            let _ = shared.gate.set(gate);
+            let Some(gate) = shared.gate.get() else { bail!("the gate is not set") };
+            let attributes = gate.attributes();
+            Self::when_allowed(shared, || rti.subscribe_object_class_attributes(&gate.class, &attributes))
+                .context("cannot subscribe to the types of the federates")?;
+        }
         for &class in ObjectClass::all(version) {
             let Some(handle) = table.class(class) else { continue };
             let attributes = table.attributes_of_class(class);
             if attributes.is_empty() || class == ObjectClass::EmbeddedSystem {
                 continue;
             }
-            Self::when_allowed(shared, || rti.publish_object_class_attributes(handle, &attributes))
-                .with_context(|| format!("cannot publish {}", class.name()))?;
+            // Only leaf classes of the RPR FOM 3.0 have instances.
+            let parent = ObjectClass::all(version).iter().any(|child| child.parent() == Some(class));
+            if version == RprVersion::V2 || !parent {
+                Self::when_allowed(shared, || rti.publish_object_class_attributes(handle, &attributes))
+                    .with_context(|| format!("cannot publish {}", class.name()))?;
+            }
             Self::when_allowed(shared, || rti.subscribe_object_class_attributes(handle, &attributes))
                 .with_context(|| format!("cannot subscribe to {}", class.name()))?;
         }
@@ -742,6 +890,11 @@ impl Federate {
                 done => return done,
             }
         }
+    }
+
+    /// The version of the RPR FOM of the federation execution joined.
+    pub fn version(&self) -> RprVersion {
+        self.shared.version.get().copied().unwrap_or(RprVersion::V2)
     }
 
     /// Hands a command to the worker.
