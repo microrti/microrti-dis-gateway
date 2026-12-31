@@ -9,8 +9,9 @@ use crate::rpr::v3::parameters::VariableParameter as Parameter;
 
 use super::super::super::appearance::{DEACTIVATED, FROZEN};
 use super::super::super::legacy::Legacy;
-use super::super::super::pdu::{EntityState, Marking};
+use super::super::super::pdu::{Detonation, EntityState, Marking};
 use super::super::super::wire::{EntityType, VariableParameter};
+use super::warfare::detonation_indicator;
 use super::{LAST_OTHER_PARAMETERS, LAST_VARIABLE_PARAMETER, LVC_MASK, LVC_SHIFT, split_appearance};
 
 /// Something the other side has no place for.
@@ -28,6 +29,15 @@ pub enum Loss {
     /// The force, the marking, the second type, the parts, the live, virtual or constructive indicator, or states of
     /// an environmental entity: its class, `EnvironmentalEntity`, does not derive from `PhysicalEntity`.
     EnvironmentalEntity,
+    /// The LVC indicator of a fire or of a detonation: no interaction has a place for it.
+    EventLvc,
+    /// A detonation type indicator DIS does not define, taken for that of a munition.
+    DetonationType(u8),
+    /// The exploding entity of a non-munition explosion, for which `Explosion` has no parameter of its own: it has
+    /// one for the target and the exploding entity together.
+    ExplodingEntity,
+    /// The explosive material and force of an explosion sent in DIS 6, which has no descriptor for them.
+    ExplosionInDis6,
 }
 
 impl Loss {
@@ -44,6 +54,10 @@ impl fmt::Display for Loss {
             Loss::OtherParameters(kind) => write!(f, "dead reckoning parameters of type {kind}"),
             Loss::VariableParameter(kind) => write!(f, "variable parameters of type {kind}"),
             Loss::EnvironmentalEntity => f.write_str("attributes of environmental entities"),
+            Loss::EventLvc => f.write_str("the LVC indicator of fires and detonations"),
+            Loss::DetonationType(value) => write!(f, "detonation type indicator {value} taken as 0"),
+            Loss::ExplodingEntity => f.write_str("the exploding entity of explosions"),
+            Loss::ExplosionInDis6 => f.write_str("explosive material and force, in DIS 6"),
         }
     }
 }
@@ -60,6 +74,20 @@ pub fn unlisted_parameters(parameters: &[Parameter]) -> impl Iterator<Item = Los
         Parameter::Other(kind) => Some(Loss::VariableParameter(*kind)),
         _ => None,
     })
+}
+
+/// What the status of a Fire PDU says that no interaction carries.
+pub fn of_fire(status: u8) -> Option<Loss> {
+    ((status >> LVC_SHIFT) & LVC_MASK != 0).then_some(Loss::EventLvc)
+}
+
+/// What a Detonation PDU says that no interaction carries.
+pub fn of_detonation(pdu: &Detonation, status: u8) -> Vec<Loss> {
+    let indicator = detonation_indicator(status);
+    let undefined = (indicator == 3).then_some(Loss::DetonationType(indicator));
+    let exploding = (indicator == 2 && !pdu.munition.is_none()).then_some(Loss::ExplodingEntity);
+    let losses = of_fire(status).into_iter().chain(undefined).chain(exploding);
+    losses.chain(unlisted_records(&pdu.variable_parameters)).collect()
 }
 
 /// What an Entity State says that an object of `class` does not carry.

@@ -52,7 +52,7 @@ use crate::dis::pdu::{
     self, Body, Detonation, EntityState, EntityStateUpdate, Fire, Receiver, Signal, Transmitter,
 };
 use crate::dis::timestamp::{SimulatorClocks, timestamp_at, timestamp_of};
-use crate::dis::wire::{EntityId, SimulationAddress};
+use crate::dis::wire::{EntityId, MunitionDescriptor, SimulationAddress};
 use crate::geo::{
     DeadReckoning, EulerAngles, KinematicState, Vector3, extrapolate, extrapolate_in_body_axes,
 };
@@ -62,6 +62,7 @@ use crate::rpr::radio::{RadioSignal, ReceiverAttributes, TransmitterAttributes};
 use crate::rpr::v3::datatypes::{OtherParameters, SpatialVariant};
 use crate::rpr::v3::parameters::Layout;
 use crate::rpr::v3::tag::UserTag;
+use crate::rpr::v3::warfare::Detonated;
 use crate::rpr::{
     AttributeName, AttributeValues, EntityAttributes, InteractionClass, MunitionDetonation, ObjectClass,
     ParameterValues, RprVersion, WeaponFire, attr, class_of, v3,
@@ -627,16 +628,15 @@ impl Bridge {
             return;
         }
         let entities = self.config.translate.entities;
-        // Only the entities go to the RPR FOM 3.0 yet.
-        let version_2 = self.version == RprVersion::V2;
-        let warfare = self.config.translate.warfare && version_2;
-        let radio = self.config.translate.radio && version_2;
+        let warfare = self.config.translate.warfare;
+        // The radios do not go to the RPR FOM 3.0 yet.
+        let radio = self.config.translate.radio && self.version == RprVersion::V2;
         let heard = self.heard(sender(&decoded.body), header.timestamp, at);
         match decoded.body {
             Body::EntityState(pdu) if entities => self.entity_state(pdu, header.status, heard),
             Body::EntityStateUpdate(pdu) if entities => self.entity_state_update(&pdu, heard),
-            Body::Fire(pdu) if warfare => self.fire(&pdu, self.tag(&heard)),
-            Body::Detonation(pdu) if warfare => self.detonation(&pdu, self.tag(&heard)),
+            Body::Fire(pdu) if warfare => self.fire(&pdu, header.status, self.tag(&heard)),
+            Body::Detonation(pdu) if warfare => self.detonation(&pdu, header.status, self.tag(&heard)),
             Body::Transmitter(pdu) if radio => self.transmitter(pdu, heard),
             Body::Signal(pdu) if radio => self.signal(&pdu, self.tag(&heard)),
             Body::Receiver(pdu) if radio => self.receiver(pdu, heard),
@@ -1036,20 +1036,41 @@ impl Bridge {
         }
     }
 
-    fn fire(&mut self, pdu: &Fire, tag: Bytes) {
+    fn fire(&mut self, pdu: &Fire, status: u8, tag: Bytes) {
         if self.owned_by_federation(&DisKey::Entity(pdu.firing)) {
             return;
         }
-        let interaction = mapping::weapon_fire(pdu, &|id| self.name_of(id));
-        self.send_interaction(InteractionClass::WeaponFire, interaction.encode(), tag);
+        let (class, values) = match self.version {
+            RprVersion::V2 => {
+                let fire = mapping::weapon_fire(pdu, &|id| self.name_of(id));
+                (InteractionClass::WeaponFire, fire.encode())
+            }
+            RprVersion::V3 => {
+                let fire = mapping::v3::warfare::fire(pdu, status, &|id| self.name_of_other(id));
+                self.count_losses(loss::of_fire(status));
+                fire.encode()
+            }
+        };
+        self.send_interaction(class, values, tag);
     }
 
-    fn detonation(&mut self, pdu: &Detonation, tag: Bytes) {
+    fn detonation(&mut self, pdu: &Detonation, status: u8, tag: Bytes) {
         if self.owned_by_federation(&DisKey::Entity(pdu.firing)) {
             return;
         }
-        let interaction = mapping::munition_detonation(pdu, &|id| self.name_of(id));
-        self.send_interaction(InteractionClass::MunitionDetonation, interaction.encode(), tag);
+        let (class, values) = match self.version {
+            RprVersion::V2 => {
+                let detonation = mapping::munition_detonation(pdu, &|id| self.name_of(id));
+                (InteractionClass::MunitionDetonation, detonation.encode())
+            }
+            RprVersion::V3 => {
+                let name_of = |id| self.name_of_other(id);
+                let detonation = mapping::v3::warfare::detonation(pdu, status, &name_of);
+                self.count_losses(loss::of_detonation(pdu, status));
+                detonation.encode(self.config.variable_parameters)
+            }
+        };
+        self.send_interaction(class, values, tag);
     }
 
     fn transmitter(&mut self, pdu: Transmitter, heard: Heard) {
@@ -1359,9 +1380,9 @@ impl Bridge {
     fn received(&mut self, class: InteractionClass, values: &ParameterValues, tag: &[u8], at: Moment) {
         self.stats.interactions_in += 1;
         let translate = &self.config.translate;
+        // The radios of the RPR FOM 3.0 are not translated yet.
+        let radio = translate.radio && self.version == RprVersion::V2;
         let wanted = translate.hla_to_dis
-            // Those of the RPR FOM 3.0 are not translated yet.
-            && self.version == RprVersion::V2
             && match class {
                 InteractionClass::WeaponFire
                 | InteractionClass::ExpendableFire
@@ -1371,37 +1392,27 @@ impl Bridge {
                 InteractionClass::EncodedAudioRadioSignal
                 | InteractionClass::RawBinaryRadioSignal
                 | InteractionClass::ApplicationSpecificRadioSignal
-                | InteractionClass::DatabaseIndexRadioSignal => translate.radio,
+                | InteractionClass::DatabaseIndexRadioSignal => radio,
             };
         if !wanted {
             return;
         }
-        if is_gateway_tag(tag) && !self.config.translate.relay_other_gateways {
+        let marked = self.version == RprVersion::V2 && is_gateway_tag(tag);
+        if marked && !self.config.translate.relay_other_gateways {
             // A gateway brought it from DIS: it is on DIS already (perhaps this very network).
             self.stats.from_other_gateways += 1;
             return;
         }
-        let timestamp = tag_timestamp(tag).unwrap_or_else(|| self.now_timestamp(at));
-        // An event of a DIS entity (or of a federation object that cannot speak for its DIS identifier)
-        // is not sent: it is on DIS already, or would be sent under another simulator's identifier.
-        let is_dis_object = |bridge: &Bridge, name: &RtiObjectId| {
-            if name.is_empty() {
-                return false;
-            }
-            if let Some(object) =
-                bridge.hla_by_name.get(name.as_str()).and_then(|h| bridge.hla_objects.get(h))
-            {
-                return object.conflict || object.from_gateway;
-            }
-            bridge.dis_by_name.contains_key(name.as_str())
-                || DisKey::from_object_name(name.as_str())
-                    .is_some_and(|key| bridge.dis_objects.contains_key(&key))
-        };
+        let timestamp = self.timestamp_of_tag(tag, at);
+        if self.version == RprVersion::V3 {
+            self.received_warfare_3(class, values, timestamp, at);
+            return;
+        }
         let body = match class {
             InteractionClass::WeaponFire => {
                 let (fire, issues) = WeaponFire::decode(values);
                 self.stats.unreadable_values += issues.len() as u64;
-                if is_dis_object(self, &fire.firing_object) {
+                if self.is_dis_object(fire.firing_object.as_str()) {
                     // An event of a DIS entity: it is on DIS already.
                     self.stats.owned_by_federation += 1;
                     return;
@@ -1411,7 +1422,7 @@ impl Bridge {
             InteractionClass::MunitionDetonation => {
                 let (detonation, issues) = MunitionDetonation::decode(values);
                 self.stats.unreadable_values += issues.len() as u64;
-                if is_dis_object(self, &detonation.firing_object) {
+                if self.is_dis_object(detonation.firing_object.as_str()) {
                     self.stats.owned_by_federation += 1;
                     return;
                 }
@@ -1435,6 +1446,78 @@ impl Bridge {
             }
         };
         self.send_made(ForDis::whole(body), timestamp, at);
+    }
+
+    /// A fire or a detonation of the RPR FOM 3.0.
+    fn received_warfare_3(
+        &mut self,
+        class: InteractionClass,
+        values: &ParameterValues,
+        timestamp: u32,
+        at: Moment,
+    ) {
+        let unknown = RefCell::default();
+        let id_of = |name: &str| self.id_of_other(name, &unknown);
+        let issuer = |name: &str| match self.key_of_name(name) {
+            Some(DisKey::Entity(id)) => Some(id),
+            _ => None,
+        };
+        // The entity whose event it is, then the PDU: none if that entity is one of DIS.
+        let mut losses = Vec::new();
+        let (unreadable, made) = if let Some((fire, issues)) = v3::warfare::Fire::decode(class, values) {
+            let made = (!self.is_dis_object(&fire.firing_object)).then(|| {
+                let (pdu, status) = mapping::v3::warfare::fire_to_dis(&fire, &id_of, &issuer);
+                (Body::Fire(pdu), status)
+            });
+            (issues.len(), made)
+        } else if let Some((detonation, issues)) = v3::warfare::Detonation::decode(class, values) {
+            let firing = match &detonation.detonated {
+                Detonated::Munition { firing_object, .. } => firing_object,
+                Detonated::Expendable { launching_object, .. } => launching_object,
+                Detonated::Explosion { source_object, .. } => source_object,
+            };
+            let made = (!self.is_dis_object(firing)).then(|| {
+                let (pdu, status) = mapping::v3::warfare::detonation_to_dis(&detonation, &id_of, &issuer);
+                (Body::Detonation(pdu), status)
+            });
+            losses.extend(loss::unlisted_parameters(&detonation.variable_parameters));
+            (issues.len(), made)
+        } else {
+            return;
+        };
+        let unknown_names = unknown.into_inner();
+        self.stats.unreadable_values += unreadable as u64;
+        let Some((mut body, status)) = made else {
+            // An event of a DIS entity: it is on DIS already.
+            self.stats.owned_by_federation += 1;
+            return;
+        };
+        // DIS 6 has no status to say that it is an explosion: its descriptor would be read as that of a munition.
+        if self.config.output_version < 7
+            && mapping::v3::warfare::detonation_indicator(status) == 2
+            && let Body::Detonation(pdu) = &mut body
+        {
+            let alone =
+                MunitionDescriptor { munition_type: pdu.descriptor.munition_type, ..Default::default() };
+            if pdu.descriptor != alone {
+                pdu.descriptor = alone;
+                losses.push(Loss::ExplosionInDis6);
+            }
+        }
+        self.send_made(ForDis { body, status, losses, unknown_names }, timestamp, at);
+    }
+
+    /// Whether a name is that of a DIS entity, or of a federation object that cannot speak for its DIS
+    /// identifier: its events are not sent to DIS, where they are already or would be under another's identifier.
+    fn is_dis_object(&self, name: &str) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        if let Some(object) = self.hla_by_name.get(name).and_then(|h| self.hla_objects.get(h)) {
+            return object.conflict || object.from_gateway;
+        }
+        self.dis_by_name.contains_key(name)
+            || DisKey::from_object_name(name).is_some_and(|key| self.dis_objects.contains_key(&key))
     }
 
     /// The DIS transmitter of a federation signal, `None` when unknown or when it is a DIS transmitter

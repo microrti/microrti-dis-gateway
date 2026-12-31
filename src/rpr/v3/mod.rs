@@ -5,6 +5,7 @@
 //! * [`parameters`]: their articulated and attached parts, separation and associations;
 //! * [`names`]: the attributes version 2.0 does not have, or has elsewhere;
 //! * [`datatypes`]: the datatypes whose octets differ;
+//! * [`warfare`]: the interactions of fires and detonations;
 //! * [`tag`]: the user-supplied tag, which gives a date.
 //!
 //! The two versions share the names of classes and attributes but not their octets: a federation execution
@@ -16,3 +17,4 @@ pub mod entity;
 pub mod names;
 pub mod parameters;
 pub mod tag;
+pub mod warfare;

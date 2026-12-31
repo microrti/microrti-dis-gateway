@@ -19,6 +19,7 @@ mod rpr_fom_3;
 mod rpr_time;
 mod server;
 mod warfare;
+mod warfare_3;
 mod wire;
 
 /// The files of `tests/` with an executable of their own (see `Cargo.toml`).

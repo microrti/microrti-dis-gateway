@@ -25,6 +25,7 @@ use super::super::wire::{
 };
 
 pub mod loss;
+pub mod warfare;
 
 pub use loss::Loss;
 
