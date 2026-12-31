@@ -284,6 +284,7 @@ fn only_those_of_its_stream_that_transmit_send_the_audio() {
     // None says it transmits: the tag of several radios is that of none of them.
     let (mut bridge, case) = two_on_one_stream([1, 0]);
     assert_eq!(heard_from(&mut bridge, &case), Vec::<u16>::new());
+    assert_eq!(counted(&bridge), [(Loss::SharedStream, 1)]);
 }
 
 #[test]

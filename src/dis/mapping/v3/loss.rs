@@ -59,6 +59,8 @@ pub enum Loss {
     SignalFields,
     /// A sample count above what the 16-bit field of DIS holds, cut to it.
     SampleCount,
+    /// Audio of a stream tag that several radios have, none of which says it transmits: none can be chosen.
+    SharedStream,
 }
 
 impl Loss {
@@ -89,6 +91,9 @@ impl fmt::Display for Loss {
             Loss::HighFidelityInDis6 => f.write_str("High Fidelity HAVE QUICK records, in DIS 6"),
             Loss::SignalFields => f.write_str("fields of signals their class does not have"),
             Loss::SampleCount => f.write_str("sample counts above 65535, cut"),
+            Loss::SharedStream => {
+                f.write_str("audio of a shared stream tag while none of its radios transmits")
+            }
         }
     }
 }

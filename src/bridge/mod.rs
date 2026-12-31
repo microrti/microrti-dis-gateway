@@ -1688,7 +1688,12 @@ impl Bridge {
     /// 7.10.1.1).
     fn signal_transmitters(&mut self, signal: &RadioSignal) -> Vec<(EntityId, u16)> {
         let keys: Vec<DisKey> = match signal {
-            RadioSignal::EncodedAudio(audio) => self.stream_transmitters(audio.stream_tag),
+            RadioSignal::EncodedAudio(audio) => {
+                self.stream_transmitters(audio.stream_tag).unwrap_or_else(|| {
+                    self.count_losses([Loss::SharedStream]);
+                    Vec::new()
+                })
+            }
             RadioSignal::RawBinary(binary) | RadioSignal::ApplicationSpecific(binary, _) => {
                 self.key_of_name(binary.transmitter.as_str()).into_iter().collect()
             }
@@ -1708,17 +1713,19 @@ impl Bridge {
     }
 
     /// The transmitters of an audio stream. A tag that no federation transmitter has is read as DIS makes it, from
-    /// the radio's identifier.
-    fn stream_transmitters(&self, tag: u64) -> Vec<DisKey> {
+    /// the radio's identifier. `None` when several have it and none of them says it transmits.
+    fn stream_transmitters(&self, tag: u64) -> Option<Vec<DisKey>> {
         let from_tag = || {
             let (entity, radio) = mapping::from_stream_tag(tag);
             vec![DisKey::Transmitter(entity, radio)]
         };
         if self.version == RprVersion::V2 {
-            return match self.hla_by_stream.get(&tag).and_then(|handle| self.hla_objects.get(handle)) {
-                Some(object) => object.dis.into_iter().collect(),
-                None => from_tag(),
-            };
+            return Some(
+                match self.hla_by_stream.get(&tag).and_then(|handle| self.hla_objects.get(handle)) {
+                    Some(object) => object.dis.into_iter().collect(),
+                    None => from_tag(),
+                },
+            );
         }
         let mut holders = self
             .hla_sharing_stream
@@ -1727,10 +1734,10 @@ impl Bridge {
             .filter_map(|(_, handle)| self.hla_objects.get(handle))
             .peekable();
         if holders.peek().is_none() {
-            return from_tag();
+            return Some(from_tag());
         }
-        // The tag counts only while the radio transmits (7.10.1.1). The updates that say so may come after the audio:
-        // when none of them transmits, all of them are taken.
+        // The tag counts only while the radio transmits (7.10.1.1): those that do. The update that says so may come
+        // after the audio: a radio alone with its tag sends it all the same, several that share it do not.
         let holders: Vec<&HlaObject> =
             holders.filter(|object| !object.conflict && !object.from_gateway).collect();
         let transmitting = |object: &&HlaObject| {
@@ -1738,7 +1745,16 @@ impl Bridge {
             attributes.status == Some(2)
         };
         let any = holders.iter().any(transmitting);
-        holders.iter().filter(|object| !any || transmitting(object)).filter_map(|object| object.dis).collect()
+        if !any && holders.len() > 1 {
+            return None;
+        }
+        Some(
+            holders
+                .iter()
+                .filter(|object| !any || transmitting(object))
+                .filter_map(|object| object.dis)
+                .collect(),
+        )
     }
 
     fn provide_update(&mut self, handle: &ObjectInstanceHandle, attributes: &[AttributeName], at: Moment) {
