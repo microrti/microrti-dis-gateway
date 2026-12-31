@@ -32,14 +32,15 @@ rti = "tcp://localhost:15164"
 federation = "RPR"
 federate_name = "dis-gateway"
 federate_type = "microrti-dis-gateway"
-# The FOM modules: files or file:, http:, https: URLs. They must hold the RPR FOM 2.0 classes the
-# gateway uses (RPR-Foundation, RPR-Enumerations, RPR-Base, RPR-Physical, RPR-Warfare,
-# RPR-Communication); they are not shipped with the gateway.
+# The FOM modules: files or file:, http:, https: URLs. They must hold the RPR FOM classes the gateway
+# uses, of version 2.0 (RPR-Foundation, RPR-Enumerations, RPR-Base, RPR-Physical, RPR-Warfare,
+# RPR-Communication) or of version 3.0 (the modules of that version); they are not shipped with the
+# gateway. The gateway takes the version from the federation.
 fom_modules = []
 # Create the federation execution with these modules when it does not exist (and destroy it on exit
 # when nobody else is joined).
 create_federation = true
-# RPR FOM 3.0 (not accepted yet): how articulated parts, attached parts and associations are written, on
+# RPR FOM 3.0: how articulated parts, attached parts and associations are written, on
 # which the standard contradicts itself. "literal": their length right after their type; "aligned": on a
 # multiple of 4 octets. Both are read.
 variable_parameters = "literal"
@@ -81,10 +82,14 @@ hla_to_dis = true
 entities = true
 warfare = true
 radio = true
-# Send to DIS what a gateway brought into the federation from DIS (its tags end with "/DIS"). Off: a
-# second gateway on the same DIS network would send everything back. Turn it on only when each gateway of
-# the federation serves a DIS network of its own, to relay between DIS sites.
+# Send to DIS what a gateway brought into the federation from DIS (on the RPR FOM 2.0 its tags end with
+# "/DIS"; on 3.0 its producer is a federate of a gateway type). Off: a second gateway on the same DIS
+# network would send everything back. Turn it on only when each gateway of the federation serves a DIS
+# network of its own, to relay between DIS sites.
 relay_other_gateways = false
+# RPR FOM 3.0: the federate types of the other gateways, whose entities are not sent to DIS. The type of
+# this gateway (hla.federate_type) counts as one of them. A gateway of another type is not recognized.
+gateway_federate_types = ["microrti-dis-gateway"]
 
 [legacy]
 # DIS versions accepted on input (4: 1278 draft 1994, 5: 1278.1-1995, 6: 1278.1a-1998, 7: 1278.1-2012).

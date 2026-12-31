@@ -9,28 +9,38 @@ versions of MicroRTI, whose published crates it uses (`microrti-client` and `mic
 
 ### Added
 
-- `rpr::v3`: the names, the datatypes and the user-supplied tag of the RPR FOM 3.0. The gateway does not run on
-  that version yet, and still refuses it.
-- The entities on the RPR FOM 3.0, in the core of the gateway (`dis::mapping::v3`): one attribute for each field of
-  the appearance and of the capabilities, the live, virtual or constructive indicator of the PDU status, the other
-  parameters of dead reckoning, separations, entity types and associations beside the articulated and attached
-  parts. Dead reckoning algorithms 6 to 9 move an entity along its own axes. An entity of a kind without an object
-  class is not registered: it is counted, and the first of each kind is logged.
-- `hla.variable_parameters`: how the articulated parts are written in the RPR FOM 3.0, whose standard contradicts
-  itself. The gateway reads four layouts whatever this setting is.
-- Statistics: entities without an object class, and times when a simulator's clock was too far off to be followed.
-- `dis::timestamp`: the dates that the RPR FOM 3.0 wants where DIS has a time past the hour, chosen simulator by
-  simulator, and the way back.
+- **The gateway runs on the RPR FOM 3.0** (SISO-STD-001.1-2025) as well as on 2.0, and takes the version from
+  the federation each time it joins. Entities, fire, detonations and radios cross both ways.
+  - One attribute for each field of the appearance and of the capabilities, the live, virtual or constructive
+    indicator, the other parameters of dead reckoning, separations, entity types and associations beside the
+    articulated and attached parts.
+  - By the PDU status of DIS 7: `ExpendableFire`, `ExpendableBurst` and `Explosion` beside `WeaponFire` and
+    `MunitionDetonation`.
+  - Radios: the radio attached indicator, more modulation parameters and the High Fidelity HAVE QUICK
+    records.
+  - Loops: what a federate of a gateway type produces never goes to DIS (`translate.gateway_federate_types`),
+    and nothing of a federate goes to DIS before the Management Object Model has said its type.
+  - Dates: the hour of each simulator is chosen as the RPR FOM 3.0 wants a date, and DIS gives only the time
+    past the hour.
+  - `hla.variable_parameters`: how the articulated parts are written, on which the standard contradicts
+    itself. The gateway reads four forms whatever this setting is.
+  - What has no place in the RPR FOM 3.0 is counted and logged once; the README lists it.
+- Statistics: entities without an object class, hours chosen again, what was not carried, names without a DIS
+  identifier, what was held for a producer of unknown type and dropped. On the RPR FOM 3.0, the values of
+  federation objects that cannot be read are counted too.
+- `rpr::v3`: the names, the datatypes and the user-supplied tag of the RPR FOM 3.0. `dis::timestamp`: the
+  dates of the RPR FOM 3.0 and the way back.
 
 ### Changed
 
-- For code that uses the crate as a library: names depend on the version of the RPR FOM (`rpr::RprVersion`).
-  `ObjectClass::all(version)` and `InteractionClass::all(version)` replace the constants `ALL`;
-  `InteractionClass::name`, `InteractionClass::parameters`, `names::attributes_of` and
-  `hla::HandleTable::resolve` take a version.
-- For the same code: `Bridge::hla_connected` takes the version of the RPR FOM too, and
-  `mapping::entity_update_attributes` is gone, because the core now applies an Entity State Update to the last
-  Entity State. What goes to the federation and to DIS on the RPR FOM 2.0 is the same, octet for octet.
+- The gateway no longer refuses a federation on the RPR FOM 3.0. On the RPR FOM 2.0 what goes to the
+  federation and to DIS is the same as in 0.2.0, octet for octet.
+- **Breaking** for code that uses the crate as a library: names depend on the version of the RPR FOM
+  (`rpr::RprVersion`). `ObjectClass::all(version)` and `InteractionClass::all(version)` replace the constants
+  `ALL`; `InteractionClass::name`, `InteractionClass::parameters`, `names::attributes_of` and
+  `hla::HandleTable::resolve` take a version. `Bridge::hla_connected` takes the version too, and
+  `mapping::entity_update_attributes` is gone: the core applies an Entity State Update to the last Entity
+  State. `hla::JoinOptions` has a new field, `gateway_federate_types`, and the configuration two new keys.
 
 ## [0.2.1] - 2026-12-30
 
