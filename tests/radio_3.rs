@@ -357,6 +357,30 @@ fn dis_6_has_no_high_fidelity_record() {
     assert_eq!(counted(&bridge), [(Loss::HighFidelityInDis6, 1)]);
 }
 
+/// Before DIS 7 the clear channel field of the CCTT SINCGARS record follows the key.
+#[test]
+fn dis_6_gets_the_older_layout_of_the_cctt_sincgars_record() {
+    let parameters = |octets: &[u8]| {
+        let cut = split(octets, &SplitOptions::default());
+        let Some(Body::Transmitter(sent)) = pdu::decode(&cut.frames[0]).expect("a PDU").map(|d| d.body)
+        else {
+            panic!("not a Transmitter PDU")
+        };
+        sent.modulation_parameters
+    };
+    // The case is a PDU of DIS 6, with a clear channel set.
+    let case = case("cctt-sincgars-dis-6");
+    assert_eq!(case.dis[0], 6);
+    let config = BridgeConfig { output_version: 6, ..BridgeConfig::default() };
+    let mut bridge = connected(config, start());
+    let values = attributes(ObjectClass::RadioTransmitter, &case.objects[0]);
+    discover(&mut bridge, 1, ObjectClass::RadioTransmitter, &values, tag(start()), start());
+    let (pdus, _) = drain(&mut bridge);
+    let [sent] = &pdus[..] else { panic!("{pdus:?}") };
+    assert_eq!(parameters(sent), parameters(&case.dis));
+    assert_ne!(parameters(sent), parameters(&case.back[0]));
+}
+
 /// What DIS says of its own radios does not come back to it from the federation.
 #[test]
 fn the_signals_of_a_dis_transmitter_are_not_sent_back() {

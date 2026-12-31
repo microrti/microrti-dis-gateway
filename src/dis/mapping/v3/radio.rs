@@ -1,8 +1,12 @@
 //! Radios to the RPR FOM 3.0 and back (SISO-STD-001-2025, 7.10 and 9.6).
 //!
 //! The layouts read in DIS octets are those of the Basic HAVE QUICK and CCTT SINCGARS modulation parameters and of
-//! the High Fidelity HAVE QUICK variable record (type 3000). What has no place in the Communication module is
-//! lost, and returned as [`Loss`].
+//! the High Fidelity HAVE QUICK variable record (type 3000), in the annex of IEEE 1278.1-2012 on radio systems. What
+//! has no place in the Communication module is lost, and returned as [`Loss`].
+//!
+//! The CCTT SINCGARS record moved its clear channel field in DIS 7, after the start of message; a PDU of an earlier
+//! version has it after the key, the layout of Wireshark and open-dis (no text of those versions was read). The
+//! version of each PDU says which.
 
 use crate::rpr::datatypes::EntityTypeStruct;
 use crate::rpr::radio::RadioSignal;
@@ -76,41 +80,45 @@ fn basic_have_quick(octets: &[u8]) -> Result<BasicHaveQuick, WireError> {
     Ok(BasicHaveQuick { net, word_of_day_index, time_of_day: reader.u32()? })
 }
 
-fn cctt_sincgars(octets: &[u8]) -> Result<CcttSincgars, WireError> {
+/// The CCTT SINCGARS parameters of a PDU of this DIS version.
+fn cctt_sincgars(octets: &[u8], version: u8) -> Result<CcttSincgars, WireError> {
     let mut reader = Reader::new(octets);
     let net_id = reader.u16()?;
     let hop_set_id = reader.u16()?;
     let lockout_set_id = reader.u16()?;
     let start_of_message = reader.u8()?;
-    reader.skip(1)?;
+    // The clear channel in DIS 7, reserved before.
+    let second = reader.u8()?;
     let synchronization_time_offset = i32::from_be_bytes(reader.u32()?.to_be_bytes());
     let transmission_security_key = reader.u16()?;
+    let clear_channel = if version >= 7 { second } else { reader.u8()? };
     Ok(CcttSincgars {
         net_id,
         hop_set_id,
         lockout_set_id,
         start_of_message,
-        clear_channel: reader.u8()?,
+        clear_channel,
         synchronization_time_offset,
         transmission_security_key,
     })
 }
 
 /// The modulation system of a radio system and its parameters; parameters of another length are all zero.
-fn modulation_system(system: u16, parameters: &[u8]) -> ModulationSystem {
+fn modulation_system(system: u16, parameters: &[u8], version: u8) -> ModulationSystem {
     let parameters = if parameters.len() == PARAMETERS_LEN { parameters } else { &[] };
     let basic = || basic_have_quick(parameters).unwrap_or_default();
     match system {
         2 => ModulationSystem::HaveQuick1(basic()),
         3 => ModulationSystem::HaveQuick2(basic()),
         4 => ModulationSystem::Saturn(basic()),
-        6 => ModulationSystem::CcttSincgars(cctt_sincgars(parameters).unwrap_or_default()),
+        6 => ModulationSystem::CcttSincgars(cctt_sincgars(parameters, version).unwrap_or_default()),
         system => ModulationSystem::Plain(system),
     }
 }
 
-/// The DIS modulation parameters of a system: none when the system has none here, or all of them are zero.
-fn modulation_parameters(system: &ModulationSystem) -> Vec<u8> {
+/// The DIS modulation parameters of a system in this DIS version: none when the system has none here, or all of
+/// them are zero.
+fn modulation_parameters(system: &ModulationSystem, version: u8) -> Vec<u8> {
     let mut writer = Writer::with_capacity(PARAMETERS_LEN);
     match system {
         ModulationSystem::HaveQuick1(p) | ModulationSystem::HaveQuick2(p) | ModulationSystem::Saturn(p)
@@ -127,11 +135,15 @@ fn modulation_parameters(system: &ModulationSystem) -> Vec<u8> {
             writer.u16(p.hop_set_id);
             writer.u16(p.lockout_set_id);
             writer.u8(p.start_of_message);
-            writer.zeros(1);
+            writer.u8(if version >= 7 { p.clear_channel } else { 0 });
             writer.u32(u32::from_be_bytes(p.synchronization_time_offset.to_be_bytes()));
             writer.u16(p.transmission_security_key);
-            writer.u8(p.clear_channel);
-            writer.zeros(1);
+            if version >= 7 {
+                writer.zeros(2);
+            } else {
+                writer.u8(p.clear_channel);
+                writer.zeros(1);
+            }
         }
         _ => {}
     }
@@ -140,9 +152,10 @@ fn modulation_parameters(system: &ModulationSystem) -> Vec<u8> {
 
 fn high_fidelity(octets: &[u8]) -> Result<HighFidelityHaveQuick, WireError> {
     let mut reader = Reader::new(octets);
+    reader.skip(2)?;
     let net = net_id(&mut reader)?;
     let time_of_day_transmitted = reader.u8()?;
-    reader.skip(3)?;
+    reader.skip(1)?;
     let time_of_day_delta = i32::from_be_bytes(reader.u32()?.to_be_bytes());
     Ok(HighFidelityHaveQuick {
         net,
@@ -159,9 +172,10 @@ fn high_fidelity(octets: &[u8]) -> Result<HighFidelityHaveQuick, WireError> {
 
 fn high_fidelity_record(data: &HighFidelityHaveQuick) -> TransmitterParameter {
     let mut writer = Writer::with_capacity(HIGH_FIDELITY_LEN);
+    writer.zeros(2);
     write_net_id(&data.net, &mut writer);
     writer.u8(data.time_of_day_transmitted);
-    writer.zeros(3);
+    writer.zeros(1);
     writer.u32(u32::from_be_bytes(data.time_of_day_delta.to_be_bytes()));
     for word in [data.word_1, data.word_2, data.word_3, data.word_4, data.word_5, data.word_6] {
         writer.u32(word);
@@ -211,9 +225,14 @@ fn radio_type_to_dis(t: EntityTypeStruct) -> RadioType {
     }
 }
 
-/// The `RadioTransmitter` attributes of a Transmitter PDU of PDU status `status`; `host` names the entity it
-/// belongs to.
-pub fn transmitter(pdu: &Transmitter, host: String, status: u8) -> (TransmitterAttributes, Vec<Loss>) {
+/// The `RadioTransmitter` attributes of a Transmitter PDU of PDU status `status` and DIS version `version`; `host`
+/// names the entity it belongs to.
+pub fn transmitter(
+    pdu: &Transmitter,
+    host: String,
+    status: u8,
+    version: u8,
+) -> (TransmitterAttributes, Vec<Loss>) {
     let (indicator, undefined) = attached(status);
     let mut losses: Vec<Loss> = lvc(status).into_iter().chain(undefined).collect();
     let m = pdu.modulation;
@@ -224,8 +243,8 @@ pub fn transmitter(pdu: &Transmitter, host: String, status: u8) -> (TransmitterA
     if !detailed && m.detail != 0 {
         losses.push(Loss::ModulationDetail);
     }
-    let system = modulation_system(m.radio_system, &pdu.modulation_parameters);
-    if modulation_parameters(&system) != pdu.modulation_parameters {
+    let system = modulation_system(m.radio_system, &pdu.modulation_parameters, version);
+    if modulation_parameters(&system, version) != pdu.modulation_parameters {
         losses.push(Loss::ModulationParameters(m.radio_system));
     }
     let pattern = antenna_pattern(pdu.antenna_pattern_type, &pdu.antenna_pattern);
@@ -270,9 +289,9 @@ pub fn transmitter(pdu: &Transmitter, host: String, status: u8) -> (TransmitterA
     (attributes, losses)
 }
 
-/// The Transmitter PDU of `RadioTransmitter` attributes and its PDU status, `None` without the host entity and
-/// radio index.
-pub fn transmitter_to_dis(attributes: &TransmitterAttributes) -> Option<(Transmitter, u8)> {
+/// The Transmitter PDU of `RadioTransmitter` attributes and its PDU status, for DIS version `version`; `None`
+/// without the host entity and radio index.
+pub fn transmitter_to_dis(attributes: &TransmitterAttributes, version: u8) -> Option<(Transmitter, u8)> {
     let (antenna_pattern_type, antenna_pattern) =
         antenna_pattern_to_dis(&attributes.antenna_pattern.unwrap_or_default());
     let system = attributes.modulation_system.unwrap_or_default();
@@ -301,7 +320,7 @@ pub fn transmitter_to_dis(attributes: &TransmitterAttributes) -> Option<(Transmi
         crypto_system: attributes.crypto_system.unwrap_or(0),
         crypto_key: (attributes.encryption_key.unwrap_or(0) & 0x7FFF)
             | (u16::from(attributes.cryptographic_mode.unwrap_or(0) != 0) << 15),
-        modulation_parameters: modulation_parameters(&system),
+        modulation_parameters: modulation_parameters(&system, version),
         antenna_pattern,
         variable_parameters: attributes.high_fidelity.iter().flatten().map(high_fidelity_record).collect(),
     };
@@ -320,7 +339,8 @@ pub fn receiver(
     let attributes = ReceiverAttributes {
         host_entity: Some(pdu.entity_id.into()),
         host_object: Some(if indicator == UNATTACHED { String::new() } else { host }),
-        relative_position: None,
+        // Required by the RPR FOM (SISO-STD-001-2025, 7.5.1.2), and no field of a Receiver PDU: the host's origin.
+        relative_position: Some(Default::default()),
         attached: Some(indicator),
         radio_index: Some(pdu.radio_number),
         received_power: Some(pdu.received_power),

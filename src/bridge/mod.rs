@@ -362,8 +362,9 @@ pub fn tag_timestamp(tag: &[u8]) -> Option<u32> {
 enum DisState {
     /// An Entity State, with what the Entity State Updates after it changed, and its PDU status.
     Entity(Box<EntityState>, u8),
-    /// A radio PDU and its PDU status.
-    Transmitter(Box<Transmitter>, u8),
+    /// A radio PDU and its PDU status; that of a transmitter with its DIS version too, which says how some of its
+    /// records are laid out.
+    Transmitter(Box<Transmitter>, u8, u8),
     Receiver(Receiver, u8),
 }
 
@@ -648,7 +649,7 @@ impl Bridge {
             Body::EntityStateUpdate(pdu) if entities => self.entity_state_update(&pdu, heard),
             Body::Fire(pdu) if warfare => self.fire(&pdu, header.status, self.tag(&heard)),
             Body::Detonation(pdu) if warfare => self.detonation(&pdu, header.status, self.tag(&heard)),
-            Body::Transmitter(pdu) if radio => self.transmitter(pdu, header.status, heard),
+            Body::Transmitter(pdu) if radio => self.transmitter(pdu, header.status, header.version, heard),
             Body::Signal(pdu) if radio => self.signal(&pdu, header.status, self.tag(&heard)),
             Body::Receiver(pdu) if radio => self.receiver(pdu, header.status, heard),
             _ => self.stats.switched_off += 1,
@@ -736,7 +737,7 @@ impl Bridge {
                 let attributes = mapping::v3::entity_attributes(pdu, *status, class, legacy, &name_of);
                 Some((class, attributes.encode(class, self.config.variable_parameters)))
             }
-            (RprVersion::V2, DisState::Transmitter(pdu, _)) => {
+            (RprVersion::V2, DisState::Transmitter(pdu, ..)) => {
                 let values = mapping::transmitter_attributes(pdu, self.name_of(pdu.entity_id)).encode();
                 Some((ObjectClass::RadioTransmitter, values))
             }
@@ -751,8 +752,8 @@ impl Bridge {
                 let values = mapping::receiver_attributes(pdu, host, transmitter).encode();
                 Some((ObjectClass::RadioReceiver, values))
             }
-            (RprVersion::V3, DisState::Transmitter(pdu, status)) => {
-                let (attributes, _) = self.transmitter_3(pdu, *status);
+            (RprVersion::V3, DisState::Transmitter(pdu, status, version)) => {
+                let (attributes, _) = self.transmitter_3(pdu, *status, *version);
                 Some((ObjectClass::RadioTransmitter, attributes.encode()))
             }
             (RprVersion::V3, DisState::Receiver(pdu, status)) => {
@@ -763,8 +764,13 @@ impl Bridge {
     }
 
     /// A transmitter of DIS in the RPR FOM 3.0, and what is lost of it.
-    fn transmitter_3(&self, pdu: &Transmitter, status: u8) -> (v3::radio::TransmitterAttributes, Vec<Loss>) {
-        mapping::v3::radio::transmitter(pdu, self.name_of_other(pdu.entity_id), status)
+    fn transmitter_3(
+        &self,
+        pdu: &Transmitter,
+        status: u8,
+        version: u8,
+    ) -> (v3::radio::TransmitterAttributes, Vec<Loss>) {
+        mapping::v3::radio::transmitter(pdu, self.name_of_other(pdu.entity_id), status, version)
     }
 
     /// A receiver of DIS in the RPR FOM 3.0, and what is lost of it. A transmitter the federation does not have (not
@@ -826,7 +832,9 @@ impl Bridge {
             self.count_losses(loss::of_entity_state(pdu, *status, class, &self.config.legacy));
         }
         let radio_losses = match (self.version, &state) {
-            (RprVersion::V3, DisState::Transmitter(pdu, status)) => self.transmitter_3(pdu, *status).1,
+            (RprVersion::V3, DisState::Transmitter(pdu, status, version)) => {
+                self.transmitter_3(pdu, *status, *version).1
+            }
             (RprVersion::V3, DisState::Receiver(pdu, status)) => self.receiver_3(pdu, *status).1,
             _ => Vec::new(),
         };
@@ -1113,10 +1121,10 @@ impl Bridge {
         self.send_interaction(class, values, tag);
     }
 
-    fn transmitter(&mut self, pdu: Transmitter, status: u8, heard: Heard) {
+    fn transmitter(&mut self, pdu: Transmitter, status: u8, version: u8, heard: Heard) {
         let dis = DisKey::Transmitter(pdu.entity_id, pdu.radio_number);
         if !self.owned_by_federation(&dis) {
-            self.dis_object(dis, DisState::Transmitter(Box::new(pdu), status), heard);
+            self.dis_object(dis, DisState::Transmitter(Box::new(pdu), status, version), heard);
         }
     }
 
@@ -1412,7 +1420,8 @@ impl Bridge {
                 if leaving {
                     attributes.status = Some(0);
                 }
-                let (mut pdu, status) = mapping::v3::radio::transmitter_to_dis(&attributes)?;
+                let version = self.config.output_version;
+                let (mut pdu, status) = mapping::v3::radio::transmitter_to_dis(&attributes, version)?;
                 // DIS 6 has no variable records.
                 let mut losses = Vec::new();
                 if self.config.output_version < 7 && !pdu.variable_parameters.is_empty() {
