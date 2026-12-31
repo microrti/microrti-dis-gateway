@@ -20,7 +20,7 @@ pub mod orientation;
 mod vector;
 pub mod wgs84;
 
-pub use dead_reckoning::{DeadReckoning, KinematicState, extrapolate};
+pub use dead_reckoning::{DeadReckoning, KinematicState, extrapolate, extrapolate_in_body_axes};
 pub use orientation::{EulerAngles, LocalAttitude, ecef_to_ned, ned_to_ecef};
 pub use vector::{Matrix3, Vector3};
 pub use wgs84::{Ecef, Geodetic, ecef_to_geodetic, geodetic_to_ecef};

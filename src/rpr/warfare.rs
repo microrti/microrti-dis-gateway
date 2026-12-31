@@ -232,7 +232,7 @@ impl MunitionDetonation {
 mod tests {
     use super::*;
     use crate::rpr::datatypes::ParameterValue;
-    use crate::rpr::names::InteractionClass;
+    use crate::rpr::names::{InteractionClass, RprVersion};
 
     #[test]
     fn weapon_fire_round_trips_and_names_every_parameter_of_the_class() {
@@ -255,7 +255,7 @@ mod tests {
         };
         let values = fire.encode();
         let names: Vec<&str> = values.keys().copied().collect();
-        let mut expected = InteractionClass::WeaponFire.parameters().to_vec();
+        let mut expected = InteractionClass::WeaponFire.parameters(RprVersion::V2).to_vec();
         expected.sort_unstable();
         assert_eq!(names, expected);
         let (back, issues) = WeaponFire::decode(&values);
@@ -276,7 +276,7 @@ mod tests {
             ..Default::default()
         };
         let mut values = detonation.encode();
-        assert_eq!(values.len(), InteractionClass::MunitionDetonation.parameters().len());
+        assert_eq!(values.len(), InteractionClass::MunitionDetonation.parameters(RprVersion::V2).len());
         let (back, issues) = MunitionDetonation::decode(&values);
         assert!(issues.is_empty());
         assert_eq!(back, detonation);

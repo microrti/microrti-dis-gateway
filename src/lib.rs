@@ -1,5 +1,5 @@
 //! A gateway federate between a DIS network (IEEE 1278.1, versions 6 and 7) and an HLA 4 federation
-//! execution that uses the RPR FOM 2.0.
+//! execution that uses the RPR FOM 2.0 or 3.0.
 #![warn(missing_docs)]
 
 pub mod app;

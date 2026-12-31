@@ -9,6 +9,7 @@
 //! parameters", appearance bits without an attribute, capabilities above bit 3, variable parameter records
 //! other than articulated and attached parts, a transmitter's modulation parameters, spread spectrum bits
 //! and antenna patterns other than omnidirectional and beam, the DIS 7 variable transmitter parameters.
+//! [`v3`] does the same for the RPR FOM 3.0.
 
 use crate::rpr::datatypes::{
     AntennaPattern, ArticulatedParameter, AudioData, BeamAntenna, EntityIdentifier, EntityTypeStruct,
@@ -24,13 +25,15 @@ use crate::rpr::{EntityAttributes, MunitionDetonation, WeaponFire};
 use super::appearance::{self, DEACTIVATED, FROZEN};
 use super::legacy::{AppearanceLayout, Legacy};
 use super::pdu::{
-    DeadReckoningParameters, Detonation, EntityState, EntityStateUpdate, Fire, Marking, ModulationType,
-    RadioType, Receiver, Signal, Transmitter,
+    DeadReckoningParameters, Detonation, EntityState, Fire, Marking, ModulationType, RadioType, Receiver,
+    Signal, Transmitter,
 };
 use super::wire::{
     EntityId, EntityType, MunitionDescriptor, Orientation, Reader, VariableParameter, Vec3f32, Vec3f64,
     Writer,
 };
+
+pub mod v3;
 
 impl From<EntityId> for EntityIdentifier {
     fn from(id: EntityId) -> Self {
@@ -235,31 +238,6 @@ pub fn entity_attributes(pdu: &EntityState, legacy: &Legacy) -> EntityAttributes
     attributes
 }
 
-/// The attributes an Entity State Update changes, given the full attributes the entity had (its type,
-/// dead reckoning algorithm, acceleration and angular velocity come from there).
-pub fn entity_update_attributes(
-    pdu: &EntityStateUpdate,
-    previous: &EntityAttributes,
-    legacy: &Legacy,
-) -> EntityAttributes {
-    let entity_type: EntityType = previous.entity_type.unwrap_or_default().into();
-    let layout = legacy.layout(pdu.entity_id.address, &entity_type);
-    let before = previous.spatial.unwrap_or_default();
-    let mut attributes = EntityAttributes {
-        spatial: Some(Spatial {
-            world_location: pdu.location.into(),
-            is_frozen: pdu.appearance & FROZEN != 0,
-            orientation: pdu.orientation.into(),
-            velocity: pdu.velocity.into(),
-            ..before
-        }),
-        articulated_parameters: Some(articulated_parameters(&pdu.variable_parameters)),
-        ..EntityAttributes::default()
-    };
-    appearance::split(layout, pdu.appearance, &mut attributes);
-    attributes
-}
-
 /// The Entity State of entity attributes, `None` without an identifier, a type and a location. With
 /// `deactivated` the appearance says the entity leaves.
 pub fn entity_state(attributes: &EntityAttributes, deactivated: bool) -> Option<EntityState> {
@@ -415,7 +393,7 @@ pub fn from_stream_tag(tag: u64) -> (EntityId, u16) {
 /// Length of a DIS beam antenna pattern record.
 const BEAM_PATTERN_LEN: usize = 40;
 
-fn beam_from_dis(octets: &[u8]) -> Option<BeamAntenna> {
+pub(crate) fn beam_from_dis(octets: &[u8]) -> Option<BeamAntenna> {
     if octets.len() < BEAM_PATTERN_LEN {
         return None;
     }
@@ -436,7 +414,7 @@ fn beam_from_dis(octets: &[u8]) -> Option<BeamAntenna> {
     })
 }
 
-fn beam_to_dis(beam: &BeamAntenna) -> Vec<u8> {
+pub(crate) fn beam_to_dis(beam: &BeamAntenna) -> Vec<u8> {
     let mut writer = Writer::with_capacity(BEAM_PATTERN_LEN);
     Orientation::from(beam.orientation).write(&mut writer);
     writer.f32(beam.azimuth_beamwidth);
@@ -764,26 +742,6 @@ mod tests {
         assert!(attributes.spatial.unwrap().is_frozen);
         let back = entity_state(&attributes, true).unwrap();
         assert_eq!(back.appearance & (FROZEN | DEACTIVATED), FROZEN | DEACTIVATED);
-    }
-
-    #[test]
-    fn an_entity_state_update_keeps_the_dead_reckoning_of_the_entity() {
-        let legacy = Legacy::default();
-        let previous = entity_attributes(&tank(), &legacy);
-        let update = EntityStateUpdate {
-            entity_id: tank().entity_id,
-            velocity: Vec3f32::new(1.0, 1.0, 1.0),
-            location: Vec3f64::new(1.0, 2.0, 3.0),
-            orientation: Orientation::default(),
-            appearance: 0,
-            variable_parameters: Vec::new(),
-        };
-        let changed = entity_update_attributes(&update, &previous, &legacy);
-        let spatial = changed.spatial.unwrap();
-        assert_eq!(spatial.algorithm, 4);
-        assert_eq!(spatial.acceleration, previous.spatial.unwrap().acceleration);
-        assert_eq!(spatial.world_location, WorldLocation { x: 1.0, y: 2.0, z: 3.0 });
-        assert_eq!(changed.entity_type, None, "an update does not repeat the type");
     }
 
     #[test]

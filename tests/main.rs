@@ -7,17 +7,25 @@ mod anti_echo;
 mod bridge;
 mod coordination;
 mod entities;
+mod entities_3;
 mod fom_version;
 mod lifecycle;
+mod loops_3;
 mod open_dis;
+mod parameters_3;
 mod radio;
+mod radio_3;
+mod reference;
 mod rpr_fom;
+mod rpr_fom_3;
+mod rpr_time;
 mod server;
 mod warfare;
+mod warfare_3;
 mod wire;
 
 /// The files of `tests/` with an executable of their own (see `Cargo.toml`).
-const OWN_EXECUTABLE: &[&str] = &[];
+const OWN_EXECUTABLE: &[&str] = &["losses_log"];
 
 /// Cargo does not build the files of `tests/` on its own (`autotests = false`): a file missing from the
 /// list above would never run.

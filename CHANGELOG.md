@@ -7,6 +7,43 @@ versions of MicroRTI, whose published crates it uses (`microrti-client` and `mic
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+### Added
+
+- **The gateway runs on the RPR FOM 3.0** (SISO-STD-001.1-2025) as well as on 2.0, and takes the version from
+  the federation each time it joins. Entities, fire, detonations and radios cross both ways.
+  - One attribute for each field of the appearance and of the capabilities, the live, virtual or constructive
+    indicator, the other parameters of dead reckoning, separations, entity types and associations beside the
+    articulated and attached parts.
+  - By the PDU status of DIS 7: `ExpendableFire`, `ExpendableBurst` and `Explosion` beside `WeaponFire` and
+    `MunitionDetonation`.
+  - Radios: the radio attached indicator, more modulation parameters and the High Fidelity HAVE QUICK
+    records.
+  - Loops: what a federate of a gateway type produces never goes to DIS (`translate.gateway_federate_types`),
+    and nothing of a federate goes to DIS before the Management Object Model has said its type.
+  - Dates: the hour of each simulator is chosen as the RPR FOM 3.0 wants a date, and DIS gives only the time
+    past the hour.
+  - `hla.variable_parameters`: how the articulated parts are written, on which the standard contradicts
+    itself. The gateway reads four forms whatever this setting is.
+  - What has no place in the RPR FOM 3.0 is counted and logged once; the README lists it.
+- Statistics: entities without an object class, hours chosen again, what was not carried, names without a DIS
+  identifier, what was held for a producer of unknown type and dropped. On the RPR FOM 3.0, the values of
+  federation objects that cannot be read are counted too.
+- `rpr::v3`: the names, the datatypes and the user-supplied tag of the RPR FOM 3.0. `dis::timestamp`: the
+  dates of the RPR FOM 3.0 and the way back.
+
+### Changed
+
+- The gateway no longer refuses a federation on the RPR FOM 3.0. On the RPR FOM 2.0 what goes to the
+  federation and to DIS is the same as in 0.2.0, octet for octet.
+- **Breaking** for code that uses the crate as a library: names depend on the version of the RPR FOM
+  (`rpr::RprVersion`). `ObjectClass::all(version)` and `InteractionClass::all(version)` replace the constants
+  `ALL`; `InteractionClass::name`, `InteractionClass::parameters`, `names::attributes_of` and
+  `hla::HandleTable::resolve` take a version. `Bridge::hla_connected` takes the version too, and
+  `mapping::entity_update_attributes` is gone: the core applies an Entity State Update to the last Entity
+  State. `hla::JoinOptions` has a new field, `gateway_federate_types`, and the configuration two new keys.
+
 ## [0.2.1] - 2026-12-30
 
 ### Fixed

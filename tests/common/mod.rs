@@ -24,8 +24,10 @@ use microrti_dis_gateway::dis::pdu::{self, Body, Pdu};
 use microrti_dis_gateway::dis::timestamp::timestamp_at;
 use microrti_dis_gateway::hla::{FederateCounters, FederateStats, HandleTable};
 use microrti_dis_gateway::net::NetMode;
-use microrti_dis_gateway::rpr::names::test_fom_module;
-use microrti_dis_gateway::rpr::{AttributeValues, InteractionClass, ObjectClass, ParameterValues};
+use microrti_dis_gateway::rpr::names::{test_fom_module, test_fom_module_3};
+use microrti_dis_gateway::rpr::{
+    AttributeValues, InteractionClass, ObjectClass, ParameterValues, RprVersion,
+};
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -60,6 +62,11 @@ impl Drop for TempFile {
 /// The test FOM module, as a file the gateway reads.
 pub fn test_fom_file() -> TempFile {
     TempFile::new("dis-gateway-test-fom.xml", &test_fom_module())
+}
+
+/// The test FOM module of the RPR FOM 3.0, as a file the gateway reads.
+pub fn test_fom_3_file() -> TempFile {
+    TempFile::new("dis-gateway-test-fom-3.xml", &test_fom_module_3())
 }
 
 /// A gateway configuration for the loopback interface: the gateway listens on an ephemeral port and
@@ -328,13 +335,29 @@ impl TestFederate {
     ) -> TestFederate {
         // The services block; a networked link blocks on a runtime of its own, which a test task must
         // not do on its own thread.
-        tokio::task::block_in_place(|| TestFederate::join_blocking(rti, federation, configuration))
+        tokio::task::block_in_place(|| {
+            TestFederate::join_blocking(rti, federation, configuration, RprVersion::V2, "test")
+        })
+    }
+
+    /// [`TestFederate::join`] on a version of the RPR FOM, as a federate of `federate_type`.
+    pub fn join_as(
+        rti: RtiAmbassador,
+        federation: &str,
+        version: RprVersion,
+        federate_type: &str,
+    ) -> TestFederate {
+        tokio::task::block_in_place(|| {
+            TestFederate::join_blocking(rti, federation, None, version, federate_type)
+        })
     }
 
     fn join_blocking(
         rti: RtiAmbassador,
         federation: &str,
         configuration: Option<&RtiConfiguration>,
+        version: RprVersion,
+        federate_type: &str,
     ) -> TestFederate {
         let (sender, callbacks) = mpsc::channel();
         let federate = CallbackFn::new(move |callback: Callback| {
@@ -347,10 +370,11 @@ impl TestFederate {
                 .expect("connect"),
             None => rti.connect(federate, CallbackModel::Immediate).expect("connect"),
         };
-        rti.join_federation_execution_with_name(&unique("observer"), "test", federation).expect("join");
-        let table = HandleTable::resolve(&rti);
+        rti.join_federation_execution_with_name(&unique("observer"), federate_type, federation)
+            .expect("join");
+        let table = HandleTable::resolve(&rti, version);
         assert!(table.missing.is_empty(), "the test module lacks {:?}", table.missing);
-        for class in ObjectClass::ALL {
+        for &class in ObjectClass::all(version) {
             let handle = table.class(class).expect("class").clone();
             let attributes = table.attributes_of_class(class);
             if attributes.is_empty() || class == ObjectClass::EmbeddedSystem {
@@ -359,7 +383,7 @@ impl TestFederate {
             rti.subscribe_object_class_attributes(&handle, &attributes).expect("subscribe");
             rti.publish_object_class_attributes(&handle, &attributes).expect("publish");
         }
-        for class in InteractionClass::ALL {
+        for &class in InteractionClass::all(version) {
             let handle = table.interaction(class).expect("interaction").clone();
             rti.subscribe_interaction_class(&handle).expect("subscribe");
             rti.publish_interaction_class(&handle).expect("publish");
