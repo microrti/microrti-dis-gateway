@@ -20,7 +20,7 @@ use open_dis_rust::warfare as od_warfare;
 use open_dis_rust::{AnyPdu, Pdu as _};
 
 use crate::common::{encode, ground_vehicle};
-use crate::entities_3::{bridge, connected, discover, entity, entity_states, hear, octets, start};
+use crate::entities_3::{bridge, connected, discover, entity, entity_states, handle, hear, octets, start};
 use crate::reference::Numbers;
 
 const WARFARE: &str = include_str!("data/rpr-fom-3.0-warfare.txt");
@@ -384,11 +384,19 @@ fn an_explosion_crosses_when_what_exploded_is_of_the_side_that_says_it() {
     let (header, Body::Detonation(sent)) = read(sent) else { panic!("not a Detonation PDU") };
     assert_eq!((header.status, sent.firing, sent.target), (0x20, dis, federation));
     assert_eq!(bridge.stats().owned_by_federation, 0);
+    // The exploding entity says what exploded when there is no target.
+    let bare = Detonation { munition: dis, ..explosion(federation, EntityId::NONE) };
+    let (class, _, _) = said(&mut bridge, &datagram(&Body::Detonation(bare), 0x20), start());
+    assert_eq!(class, InteractionClass::Explosion);
     // All of the federation: what the gateway, or another, sent there.
     let echo = Body::Detonation(explosion(federation, federation));
     bridge.on_datagram(&datagram(&echo, 0x20), source(), start());
     assert_eq!(drain(&mut bridge), (Vec::new(), Vec::new()));
     assert_eq!(bridge.stats().owned_by_federation, 1);
+    // What a gateway brought from DIS is not of the federation: its explosion is on DIS already.
+    bridge.on_hla(HlaEvent::OtherGateway { object: Some(handle(2)) }, start());
+    assert!(heard_from_the_federation(&mut bridge, case.class, &values, Bytes::new()).is_empty());
+    assert_eq!(bridge.stats().owned_by_federation, 2);
 }
 
 #[test]
