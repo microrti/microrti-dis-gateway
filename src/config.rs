@@ -103,8 +103,8 @@ pub struct HlaConfig {
     pub federate_name: String,
     /// The type of this federate.
     pub federate_type: String,
-    /// The FOM modules: files or `file:`, `http:`, `https:` URLs. They must contain the RPR FOM 2.0 classes
-    /// the gateway uses (see the crate documentation).
+    /// FOM modules as files or `file:`, `http:`, `https:` URLs. Provide the classes the gateway uses
+    /// from a single version of the RPR FOM (2.0 or 3.0).
     pub fom_modules: Vec<String>,
     /// Whether to create the federation execution with `fom_modules` when it does not exist.
     pub create_federation: bool,

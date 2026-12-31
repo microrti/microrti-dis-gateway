@@ -15,7 +15,7 @@ use tracing_subscriber::EnvFilter;
 const EXAMPLE_CONFIG: &str = include_str!("../microrti-dis-gateway.example.toml");
 
 const ABOUT: &str = "A gateway between a DIS network (IEEE 1278.1, versions 6 and 7) and an HLA 4 federation \
-                     using the RPR FOM 2.0";
+                     using the RPR FOM 2.0 or 3.0";
 
 const EXAMPLES: &str = "\
 Examples:

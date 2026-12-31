@@ -238,6 +238,8 @@ gateway; an object discovered in the federation is sent to DIS. Four layers keep
 * A late joiner that asks for the values of the gateway's objects (Request Attribute Value Update) gets them.
 * The gateway achieves every synchronization point as soon as it is announced, those already pending when it
   joins included: it has nothing to prepare, and keeps no federation waiting.
+* On the RPR FOM 3.0, the gateway can publish as soon as it joins. It does not wait for `StartResumeR`,
+  so it cannot take part in the initialization sequence of SISO-STD-001-2025, annex B, B.4.
 * **A federation with the gateway in it cannot be saved or restored.** The gateway keeps no state to go back
   to, and says so: it answers that its save, or its restoration, failed. The federation is told at once that
   the save failed (Federation Not Saved) and goes on; without that answer it would wait for ever. To save a
@@ -341,10 +343,10 @@ Not verified yet:
 
 * Simulation management (Start/Resume, Stop/Freeze, Create and Remove Entity...), collisions,
   emissions, designators, IFF, aggregates and the other PDU families are not translated yet.
-* The body-axis dead reckoning algorithms (6 to 9) are extrapolated as their world-axis counterparts, with
-  the body acceleration turned into world axes by the starting orientation, and the velocity taken in
-  world axes; whether every version of DIS gives the velocity of these algorithms in world axes has not
-  been checked against the standard.
+* For dead reckoning algorithms 6 to 9, the RPR FOM version affects the positions sent in DIS heartbeats.
+  On 2.0 the gateway takes velocity in world axes and converts acceleration to world axes using the
+  initial orientation. On 3.0 it takes both in body axes and follows those axes as the entity turns.
+  The interpretation for each DIS version still needs checking against IEEE 1278.1, annex E.
 * No HLA time management: DIS is real time, and so is the gateway.
 * No federation save or restoration (see "Life cycle").
 * On the RPR FOM 2.0, an entity the gateway has no leaf class for is registered in a class above: `Platform` for a platform
