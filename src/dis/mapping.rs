@@ -393,7 +393,7 @@ pub fn from_stream_tag(tag: u64) -> (EntityId, u16) {
 /// Length of a DIS beam antenna pattern record.
 const BEAM_PATTERN_LEN: usize = 40;
 
-fn beam_from_dis(octets: &[u8]) -> Option<BeamAntenna> {
+pub(crate) fn beam_from_dis(octets: &[u8]) -> Option<BeamAntenna> {
     if octets.len() < BEAM_PATTERN_LEN {
         return None;
     }
@@ -414,7 +414,7 @@ fn beam_from_dis(octets: &[u8]) -> Option<BeamAntenna> {
     })
 }
 
-fn beam_to_dis(beam: &BeamAntenna) -> Vec<u8> {
+pub(crate) fn beam_to_dis(beam: &BeamAntenna) -> Vec<u8> {
     let mut writer = Writer::with_capacity(BEAM_PATTERN_LEN);
     Orientation::from(beam.orientation).write(&mut writer);
     writer.f32(beam.azimuth_beamwidth);

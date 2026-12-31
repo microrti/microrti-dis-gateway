@@ -486,14 +486,22 @@ fn the_values_are_made_again_when_the_next_federation_uses_the_other_fom() {
     bridge.hla_lost(sent_at(10));
     bridge.hla_connected(V3, sent_at(20));
     let in_3 = commands(&mut bridge);
-    let [HlaCommand::Register { class: ObjectClass::GroundVehicle, values, tag, .. }] = &in_3[..] else {
+    let [
+        HlaCommand::Register { class: ObjectClass::GroundVehicle, values, tag, .. },
+        HlaCommand::Register { class: ObjectClass::RadioTransmitter, values: radio, .. },
+    ] = &in_3[..]
+    else {
         panic!("{in_3:?}")
     };
+    // The radio too is written for the FOM it goes to: its frequency is in both, its modulation system is not.
+    assert_eq!(radio[&attr::FREQUENCY], described(&first_2)[2].2[&attr::FREQUENCY]);
+    assert!(radio.contains_key(&attr_3::RF_MODULATION_SYSTEM_PARAMETERS));
+    assert!(!radio.contains_key(&attr::RF_MODULATION_SYSTEM_TYPE));
     assert_eq!(*values, values_of(&tank).1, "what a gateway that never saw the other FOM sends");
     let date = UserTag::read(tag).expect("a tag").timestamp;
     assert!((date - microseconds(sent_at(0).wall)).abs() <= 1, "the date of the PDU, not of the connection");
     assert_eq!(bridge.stats().without_class, BTreeMap::from([(0, 1)]));
-    assert_eq!(bridge.object_counts().0, 1);
+    assert_eq!(bridge.object_counts().0, 2);
 
     // Asked for its values again, it gives them with their date.
     bridge.on_hla(

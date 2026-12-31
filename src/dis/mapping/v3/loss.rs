@@ -38,6 +38,27 @@ pub enum Loss {
     ExplodingEntity,
     /// The explosive material and force of an explosion sent in DIS 6, which has no descriptor for them.
     ExplosionInDis6,
+    /// The LVC indicator of a transmitter, a receiver or a signal: the Communication module has no place for it.
+    RadioLvc,
+    /// A radio attached indicator DIS does not define, sent as "no statement".
+    AttachedIndicator,
+    /// Bits of the spread spectrum field that are neither frequency hopping, pseudo noise nor time hopping.
+    SpreadSpectrum,
+    /// The detail of a major modulation for which `RFModulationTypeVariantStruct` has none.
+    ModulationDetail,
+    /// The parameters of an antenna pattern of this type, or what of them a beam does not have.
+    AntennaPattern(u16),
+    /// The modulation parameters of this radio system, or what of them its struct does not have.
+    ModulationParameters(u16),
+    /// A variable transmitter parameter record of this type, or what of it `HighFidelityHAVEQUICKData` does not have.
+    TransmitterRecord(u32),
+    /// The High Fidelity HAVE QUICK records of a transmitter sent in DIS 6, which has no variable records.
+    HighFidelityInDis6,
+    /// Fields of a signal that its interaction class does not have: the data link type of encoded audio, the sample
+    /// rate, sample count or further data of the others.
+    SignalFields,
+    /// A sample count above what the 16-bit field of DIS holds, cut to it.
+    SampleCount,
 }
 
 impl Loss {
@@ -58,6 +79,16 @@ impl fmt::Display for Loss {
             Loss::DetonationType(value) => write!(f, "detonation type indicator {value} taken as 0"),
             Loss::ExplodingEntity => f.write_str("the exploding entity of explosions"),
             Loss::ExplosionInDis6 => f.write_str("explosive material and force, in DIS 6"),
+            Loss::RadioLvc => f.write_str("the LVC indicator of radios and their signals"),
+            Loss::AttachedIndicator => f.write_str("radio attached indicator 3 sent as 0"),
+            Loss::SpreadSpectrum => f.write_str("unlisted bits of the spread spectrum field"),
+            Loss::ModulationDetail => f.write_str("the detail of an unlisted major modulation"),
+            Loss::AntennaPattern(kind) => write!(f, "parameters of antenna patterns of type {kind}"),
+            Loss::ModulationParameters(system) => write!(f, "modulation parameters of radio system {system}"),
+            Loss::TransmitterRecord(kind) => write!(f, "variable transmitter parameters of type {kind}"),
+            Loss::HighFidelityInDis6 => f.write_str("High Fidelity HAVE QUICK records, in DIS 6"),
+            Loss::SignalFields => f.write_str("fields of signals their class does not have"),
+            Loss::SampleCount => f.write_str("sample counts above 65535, cut"),
         }
     }
 }

@@ -13,6 +13,7 @@ mod lifecycle;
 mod open_dis;
 mod parameters_3;
 mod radio;
+mod radio_3;
 mod reference;
 mod rpr_fom;
 mod rpr_fom_3;

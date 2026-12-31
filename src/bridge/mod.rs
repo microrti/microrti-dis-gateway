@@ -35,7 +35,7 @@ pub mod echo;
 pub mod stats;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -356,8 +356,9 @@ pub fn tag_timestamp(tag: &[u8]) -> Option<u32> {
 enum DisState {
     /// An Entity State, with what the Entity State Updates after it changed, and its PDU status.
     Entity(Box<EntityState>, u8),
-    Transmitter(Box<Transmitter>),
-    Receiver(Receiver),
+    /// A radio PDU and its PDU status.
+    Transmitter(Box<Transmitter>, u8),
+    Receiver(Receiver, u8),
 }
 
 /// When a PDU was sent, and when it came.
@@ -432,8 +433,11 @@ pub struct Bridge {
     hla_objects: BTreeMap<ObjectInstanceHandle, HlaObject>,
     hla_by_dis: BTreeMap<DisKey, ObjectInstanceHandle>,
     hla_by_name: BTreeMap<String, ObjectInstanceHandle>,
-    /// Federation transmitters by stream tag: how encoded audio names its transmitter.
+    /// Federation transmitters by stream tag: how encoded audio names its transmitter. In the RPR FOM 2.0, the last
+    /// one to take the tag.
     hla_by_stream: BTreeMap<u64, ObjectInstanceHandle>,
+    /// Every federation transmitter of each stream tag: in the RPR FOM 3.0 several may carry one audio stream.
+    hla_sharing_stream: BTreeSet<(u64, ObjectInstanceHandle)>,
     next_key: u64,
     hla_up: bool,
     outputs: Vec<Output>,
@@ -477,6 +481,7 @@ impl Bridge {
             hla_by_dis: BTreeMap::new(),
             hla_by_name: BTreeMap::new(),
             hla_by_stream: BTreeMap::new(),
+            hla_sharing_stream: BTreeSet::new(),
             next_key: 1,
             hla_up: false,
             outputs: Vec::new(),
@@ -572,6 +577,7 @@ impl Bridge {
         self.hla_by_dis.clear();
         self.hla_by_name.clear();
         self.hla_by_stream.clear();
+        self.hla_sharing_stream.clear();
     }
 
     // ---- DIS in ----
@@ -629,17 +635,16 @@ impl Bridge {
         }
         let entities = self.config.translate.entities;
         let warfare = self.config.translate.warfare;
-        // The radios do not go to the RPR FOM 3.0 yet.
-        let radio = self.config.translate.radio && self.version == RprVersion::V2;
+        let radio = self.config.translate.radio;
         let heard = self.heard(sender(&decoded.body), header.timestamp, at);
         match decoded.body {
             Body::EntityState(pdu) if entities => self.entity_state(pdu, header.status, heard),
             Body::EntityStateUpdate(pdu) if entities => self.entity_state_update(&pdu, heard),
             Body::Fire(pdu) if warfare => self.fire(&pdu, header.status, self.tag(&heard)),
             Body::Detonation(pdu) if warfare => self.detonation(&pdu, header.status, self.tag(&heard)),
-            Body::Transmitter(pdu) if radio => self.transmitter(pdu, heard),
-            Body::Signal(pdu) if radio => self.signal(&pdu, self.tag(&heard)),
-            Body::Receiver(pdu) if radio => self.receiver(pdu, heard),
+            Body::Transmitter(pdu) if radio => self.transmitter(pdu, header.status, heard),
+            Body::Signal(pdu) if radio => self.signal(&pdu, header.status, self.tag(&heard)),
+            Body::Receiver(pdu) if radio => self.receiver(pdu, header.status, heard),
             _ => self.stats.switched_off += 1,
         }
     }
@@ -725,11 +730,11 @@ impl Bridge {
                 let attributes = mapping::v3::entity_attributes(pdu, *status, class, legacy, &name_of);
                 Some((class, attributes.encode(class, self.config.variable_parameters)))
             }
-            (RprVersion::V2, DisState::Transmitter(pdu)) => {
+            (RprVersion::V2, DisState::Transmitter(pdu, _)) => {
                 let values = mapping::transmitter_attributes(pdu, self.name_of(pdu.entity_id)).encode();
                 Some((ObjectClass::RadioTransmitter, values))
             }
-            (RprVersion::V2, DisState::Receiver(pdu)) => {
+            (RprVersion::V2, DisState::Receiver(pdu, _)) => {
                 let heard = DisKey::Transmitter(pdu.transmitter_entity_id, pdu.transmitter_radio_number);
                 let transmitter = if pdu.transmitter_entity_id.is_none() {
                     RtiObjectId::default()
@@ -740,9 +745,32 @@ impl Bridge {
                 let values = mapping::receiver_attributes(pdu, host, transmitter).encode();
                 Some((ObjectClass::RadioReceiver, values))
             }
-            // Not translated yet.
-            (RprVersion::V3, DisState::Transmitter(_) | DisState::Receiver(_)) => None,
+            (RprVersion::V3, DisState::Transmitter(pdu, status)) => {
+                let (attributes, _) = self.transmitter_3(pdu, *status);
+                Some((ObjectClass::RadioTransmitter, attributes.encode()))
+            }
+            (RprVersion::V3, DisState::Receiver(pdu, status)) => {
+                let (attributes, _) = self.receiver_3(pdu, *status);
+                Some((ObjectClass::RadioReceiver, attributes.encode()))
+            }
         }
+    }
+
+    /// A transmitter of DIS in the RPR FOM 3.0, and what is lost of it.
+    fn transmitter_3(&self, pdu: &Transmitter, status: u8) -> (v3::radio::TransmitterAttributes, Vec<Loss>) {
+        mapping::v3::radio::transmitter(pdu, self.name_of_other(pdu.entity_id), status)
+    }
+
+    /// A receiver of DIS in the RPR FOM 3.0, and what is lost of it. A transmitter the federation does not have (not
+    /// heard yet, perhaps) gets the name it would be registered under, as an entity does.
+    fn receiver_3(&self, pdu: &Receiver, status: u8) -> (v3::radio::ReceiverAttributes, Vec<Loss>) {
+        let heard = DisKey::Transmitter(pdu.transmitter_entity_id, pdu.transmitter_radio_number);
+        let transmitter = if pdu.transmitter_entity_id.is_none() {
+            String::new()
+        } else {
+            self.known_name(&heard).map_or_else(|| heard.object_name(), str::to_owned)
+        };
+        mapping::v3::radio::receiver(pdu, self.name_of_other(pdu.entity_id), transmitter, status)
     }
 
     /// Counts an entity the federation cannot see, for want of a class; the first one of each kind is logged.
@@ -791,6 +819,12 @@ impl Bridge {
         if let (RprVersion::V3, Some(class), DisState::Entity(pdu, status)) = (self.version, class, &state) {
             self.count_losses(loss::of_entity_state(pdu, *status, class, &self.config.legacy));
         }
+        let radio_losses = match (self.version, &state) {
+            (RprVersion::V3, DisState::Transmitter(pdu, status)) => self.transmitter_3(pdu, *status).1,
+            (RprVersion::V3, DisState::Receiver(pdu, status)) => self.receiver_3(pdu, *status).1,
+            _ => Vec::new(),
+        };
+        self.count_losses(radio_losses);
         let known = self.dis_objects.get(&dis).map(|object| object.class);
         if known.is_some_and(|known| known != class) {
             // The entity changed type to another class: a new object of the right class.
@@ -1073,21 +1107,21 @@ impl Bridge {
         self.send_interaction(class, values, tag);
     }
 
-    fn transmitter(&mut self, pdu: Transmitter, heard: Heard) {
+    fn transmitter(&mut self, pdu: Transmitter, status: u8, heard: Heard) {
         let dis = DisKey::Transmitter(pdu.entity_id, pdu.radio_number);
         if !self.owned_by_federation(&dis) {
-            self.dis_object(dis, DisState::Transmitter(Box::new(pdu)), heard);
+            self.dis_object(dis, DisState::Transmitter(Box::new(pdu), status), heard);
         }
     }
 
-    fn receiver(&mut self, pdu: Receiver, heard: Heard) {
+    fn receiver(&mut self, pdu: Receiver, status: u8, heard: Heard) {
         let dis = DisKey::Receiver(pdu.entity_id, pdu.radio_number);
         if !self.owned_by_federation(&dis) {
-            self.dis_object(dis, DisState::Receiver(pdu), heard);
+            self.dis_object(dis, DisState::Receiver(pdu, status), heard);
         }
     }
 
-    fn signal(&mut self, pdu: &Signal, tag: Bytes) {
+    fn signal(&mut self, pdu: &Signal, status: u8, tag: Bytes) {
         let dis = DisKey::Transmitter(pdu.entity_id, pdu.radio_number);
         if self.owned_by_federation(&dis) {
             return;
@@ -1095,7 +1129,16 @@ impl Bridge {
         let transmitter =
             self.dis_objects.get(&dis).map(|object| object.name.clone()).unwrap_or_else(|| dis.object_name());
         match mapping::radio_signal(pdu, RtiObjectId::new(&transmitter)) {
-            Ok(signal) => self.send_interaction(signal.class(), signal.encode(), tag),
+            Ok(signal) => {
+                let values = match self.version {
+                    RprVersion::V2 => signal.encode(),
+                    RprVersion::V3 => {
+                        self.count_losses(mapping::v3::radio::of_signal(pdu, status));
+                        v3::radio::signal_values(&signal)
+                    }
+                };
+                self.send_interaction(signal.class(), values, tag);
+            }
             Err(error) => {
                 self.stats.malformed += 1;
                 debug!(transmitter, "signal not translated: {error}");
@@ -1168,10 +1211,7 @@ impl Bridge {
         };
         let wanted = match kind {
             Kind::Entity => self.config.translate.entities,
-            // Those of the RPR FOM 3.0 are not translated yet.
-            Kind::Transmitter | Kind::Receiver => {
-                self.config.translate.radio && self.version == RprVersion::V2
-            }
+            Kind::Transmitter | Kind::Receiver => self.config.translate.radio,
         };
         if !wanted || !self.config.translate.hla_to_dis {
             return;
@@ -1218,6 +1258,7 @@ impl Bridge {
         }
         object.values.extend(values);
         let kind = object.kind;
+        let version = self.version;
         let dis = match kind {
             Kind::Entity => {
                 let identifier = object.values.get(&attr::ENTITY_IDENTIFIER);
@@ -1225,26 +1266,40 @@ impl Bridge {
                 identifier.map(|id| DisKey::Entity(id.into()))
             }
             Kind::Transmitter => {
-                let (attributes, _) = TransmitterAttributes::decode(&object.values);
-                if let Some(tag) = attributes.stream_tag
+                let (stream_tag, host, radio) = match version {
+                    RprVersion::V2 => {
+                        let (attributes, _) = TransmitterAttributes::decode(&object.values);
+                        (attributes.stream_tag, attributes.host_entity, attributes.radio_index)
+                    }
+                    RprVersion::V3 => {
+                        let (attributes, _) = v3::radio::TransmitterAttributes::decode(&object.values);
+                        (attributes.stream_tag, attributes.host_entity, attributes.radio_index)
+                    }
+                };
+                if let Some(tag) = stream_tag
                     && object.stream_tag != Some(tag)
                 {
                     if let Some(previous) = object.stream_tag.replace(tag) {
                         self.hla_by_stream.remove(&previous);
+                        self.hla_sharing_stream.remove(&(previous, handle.clone()));
                     }
                     self.hla_by_stream.insert(tag, handle.clone());
+                    self.hla_sharing_stream.insert((tag, handle.clone()));
                 }
-                attributes
-                    .host_entity
-                    .zip(attributes.radio_index)
-                    .map(|(id, radio)| DisKey::Transmitter(id.into(), radio))
+                host.zip(radio).map(|(id, radio)| DisKey::Transmitter(id.into(), radio))
             }
             Kind::Receiver => {
-                let (attributes, _) = ReceiverAttributes::decode(&object.values);
-                attributes
-                    .host_entity
-                    .zip(attributes.radio_index)
-                    .map(|(id, radio)| DisKey::Receiver(id.into(), radio))
+                let (host, radio) = match version {
+                    RprVersion::V2 => {
+                        let (attributes, _) = ReceiverAttributes::decode(&object.values);
+                        (attributes.host_entity, attributes.radio_index)
+                    }
+                    RprVersion::V3 => {
+                        let (attributes, _) = v3::radio::ReceiverAttributes::decode(&object.values);
+                        (attributes.host_entity, attributes.radio_index)
+                    }
+                };
+                host.zip(radio).map(|(id, radio)| DisKey::Receiver(id.into(), radio))
             }
         };
         let Some(dis) = dis else { return };
@@ -1287,6 +1342,9 @@ impl Bridge {
         {
             self.hla_by_stream.remove(&tag);
         }
+        if let Some(tag) = object.stream_tag {
+            self.hla_sharing_stream.remove(&(tag, handle.clone()));
+        }
         if let Some(dis) = object.dis
             && self.hla_by_dis.get(&dis) == Some(handle)
         {
@@ -1328,6 +1386,31 @@ impl Bridge {
                 }
                 mapping::entity_state(&attributes, leaving).map(Body::EntityState)
             }
+            Kind::Transmitter if self.version == RprVersion::V3 => {
+                let (mut attributes, _) = v3::radio::TransmitterAttributes::decode(&object.values);
+                if leaving {
+                    attributes.status = Some(0);
+                }
+                let (mut pdu, status) = mapping::v3::radio::transmitter_to_dis(&attributes)?;
+                // DIS 6 has no variable records.
+                let mut losses = Vec::new();
+                if self.config.output_version < 7 && !pdu.variable_parameters.is_empty() {
+                    pdu.variable_parameters.clear();
+                    losses.push(Loss::HighFidelityInDis6);
+                }
+                let body = Body::Transmitter(pdu);
+                return Some(ForDis { body, status, losses, unknown_names: Vec::new() });
+            }
+            Kind::Receiver if self.version == RprVersion::V3 => {
+                let (mut attributes, _) = v3::radio::ReceiverAttributes::decode(&object.values);
+                if leaving {
+                    attributes.status = Some(0);
+                }
+                let heard = self.transmitter_heard(attributes.transmitter.as_deref());
+                let (pdu, status) = mapping::v3::radio::receiver_to_dis(&attributes, heard)?;
+                let body = Body::Receiver(pdu);
+                return Some(ForDis { body, status, losses: Vec::new(), unknown_names: Vec::new() });
+            }
             Kind::Transmitter => {
                 let (mut attributes, _) = TransmitterAttributes::decode(&object.values);
                 if leaving {
@@ -1340,15 +1423,19 @@ impl Bridge {
                 if leaving {
                     attributes.status = Some(0);
                 }
-                let heard = attributes.transmitter.as_ref().and_then(|name| self.key_of_name(name.as_str()));
-                let heard = match heard {
-                    Some(DisKey::Transmitter(entity, radio)) => (entity, radio),
-                    _ => (EntityId::NONE, 0),
-                };
+                let heard = self.transmitter_heard(attributes.transmitter.as_ref().map(RtiObjectId::as_str));
                 mapping::receiver_pdu(&attributes, heard).map(Body::Receiver)
             }
         };
         body.map(ForDis::whole)
+    }
+
+    /// The entity and radio number of the transmitter a receiver names.
+    fn transmitter_heard(&self, name: Option<&str>) -> (EntityId, u16) {
+        match name.and_then(|name| self.key_of_name(name)) {
+            Some(DisKey::Transmitter(entity, radio)) => (entity, radio),
+            _ => (EntityId::NONE, 0),
+        }
     }
 
     /// Sends a federation object to DIS; whether a PDU went.
@@ -1380,8 +1467,7 @@ impl Bridge {
     fn received(&mut self, class: InteractionClass, values: &ParameterValues, tag: &[u8], at: Moment) {
         self.stats.interactions_in += 1;
         let translate = &self.config.translate;
-        // The radios of the RPR FOM 3.0 are not translated yet.
-        let radio = translate.radio && self.version == RprVersion::V2;
+        let radio = translate.radio;
         let wanted = translate.hla_to_dis
             && match class {
                 InteractionClass::WeaponFire
@@ -1405,7 +1491,13 @@ impl Bridge {
         }
         let timestamp = self.timestamp_of_tag(tag, at);
         if self.version == RprVersion::V3 {
-            self.received_warfare_3(class, values, timestamp, at);
+            match v3::radio::signal_of(class, values) {
+                Some((signal, issues)) => {
+                    self.stats.unreadable_values += issues.len() as u64;
+                    self.received_signal_3(&signal, timestamp, at);
+                }
+                None => self.received_warfare_3(class, values, timestamp, at),
+            }
             return;
         }
         let body = match class {
@@ -1431,7 +1523,7 @@ impl Bridge {
             _ => {
                 let Some((signal, issues)) = RadioSignal::decode(class, values) else { return };
                 self.stats.unreadable_values += issues.len() as u64;
-                let Some(transmitter) = self.signal_transmitter(&signal) else {
+                let Some(&transmitter) = self.signal_transmitters(&signal).first() else {
                     debug!(class = %class, "radio signal of an unknown transmitter, not sent to DIS");
                     return;
                 };
@@ -1446,6 +1538,26 @@ impl Bridge {
             }
         };
         self.send_made(ForDis::whole(body), timestamp, at);
+    }
+
+    /// A radio signal of the RPR FOM 3.0: one Signal PDU for each transmitter it goes out from.
+    fn received_signal_3(&mut self, signal: &RadioSignal, timestamp: u32, at: Moment) {
+        let transmitters = self.signal_transmitters(signal);
+        if transmitters.is_empty() {
+            debug!(class = %signal.class(), "radio signal of an unknown transmitter, not sent to DIS");
+        }
+        for transmitter in transmitters {
+            match mapping::signal_pdu(signal, transmitter) {
+                Ok(pdu) => {
+                    self.count_losses(mapping::v3::radio::of_received_signal(signal));
+                    self.send_made(ForDis::whole(Body::Signal(pdu)), timestamp, at);
+                }
+                Err(error) => {
+                    self.stats.encode_errors += 1;
+                    debug!("radio signal not sent to DIS: {error}");
+                }
+            }
+        }
     }
 
     /// A fire or a detonation of the RPR FOM 3.0.
@@ -1520,33 +1632,62 @@ impl Bridge {
             || DisKey::from_object_name(name).is_some_and(|key| self.dis_objects.contains_key(&key))
     }
 
-    /// The DIS transmitter of a federation signal, `None` when unknown or when it is a DIS transmitter
-    /// (whose signals are on DIS already).
-    fn signal_transmitter(&mut self, signal: &RadioSignal) -> Option<(EntityId, u16)> {
-        let key = match signal {
-            RadioSignal::EncodedAudio(audio) => {
-                let tag = audio.stream_tag;
-                match self.hla_by_stream.get(&tag).and_then(|handle| self.hla_objects.get(handle)) {
-                    Some(object) => object.dis?,
-                    None => {
-                        let (entity, radio) = mapping::from_stream_tag(tag);
-                        DisKey::Transmitter(entity, radio)
-                    }
-                }
-            }
+    /// The DIS transmitters a federation signal goes out from: none when unknown, or when it is a DIS transmitter
+    /// (whose signals are on DIS already). Only encoded audio of the RPR FOM 3.0 may have several (SISO-STD-001-2025,
+    /// 7.10.1.1).
+    fn signal_transmitters(&mut self, signal: &RadioSignal) -> Vec<(EntityId, u16)> {
+        let keys: Vec<DisKey> = match signal {
+            RadioSignal::EncodedAudio(audio) => self.stream_transmitters(audio.stream_tag),
             RadioSignal::RawBinary(binary) | RadioSignal::ApplicationSpecific(binary, _) => {
-                self.key_of_name(binary.transmitter.as_str())?
+                self.key_of_name(binary.transmitter.as_str()).into_iter().collect()
             }
-            RadioSignal::DatabaseIndex(index) => self.key_of_name(index.transmitter.as_str())?,
+            RadioSignal::DatabaseIndex(index) => {
+                self.key_of_name(index.transmitter.as_str()).into_iter().collect()
+            }
         };
-        if self.dis_objects.contains_key(&key) {
-            self.stats.owned_by_federation += 1;
-            return None;
+        let mut transmitters = Vec::with_capacity(keys.len());
+        for key in keys {
+            if self.dis_objects.contains_key(&key) {
+                self.stats.owned_by_federation += 1;
+            } else if let DisKey::Transmitter(entity, radio) = key {
+                transmitters.push((entity, radio));
+            }
         }
-        match key {
-            DisKey::Transmitter(entity, radio) => Some((entity, radio)),
-            _ => None,
+        transmitters
+    }
+
+    /// The transmitters of an audio stream. A tag that no federation transmitter has is read as DIS makes it, from
+    /// the radio's identifier.
+    fn stream_transmitters(&self, tag: u64) -> Vec<DisKey> {
+        let from_tag = || {
+            let (entity, radio) = mapping::from_stream_tag(tag);
+            vec![DisKey::Transmitter(entity, radio)]
+        };
+        if self.version == RprVersion::V2 {
+            return match self.hla_by_stream.get(&tag).and_then(|handle| self.hla_objects.get(handle)) {
+                Some(object) => object.dis.into_iter().collect(),
+                None => from_tag(),
+            };
         }
+        let mut holders = self
+            .hla_sharing_stream
+            .iter()
+            .filter(|(held, _)| *held == tag)
+            .filter_map(|(_, handle)| self.hla_objects.get(handle))
+            .peekable();
+        if holders.peek().is_none() {
+            return from_tag();
+        }
+        // The tag counts only while the radio transmits (7.10.1.1). The updates that say so may come after the audio:
+        // when none of them transmits, all of them are taken.
+        let holders: Vec<&HlaObject> =
+            holders.filter(|object| !object.conflict && !object.from_gateway).collect();
+        let transmitting = |object: &&HlaObject| {
+            let (attributes, _) = v3::radio::TransmitterAttributes::decode(&object.values);
+            attributes.status == Some(2)
+        };
+        let any = holders.iter().any(transmitting);
+        holders.iter().filter(|object| !any || transmitting(object)).filter_map(|object| object.dis).collect()
     }
 
     fn provide_update(&mut self, handle: &ObjectInstanceHandle, attributes: &[AttributeName], at: Moment) {

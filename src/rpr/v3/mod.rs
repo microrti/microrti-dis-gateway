@@ -6,6 +6,7 @@
 //! * [`names`]: the attributes version 2.0 does not have, or has elsewhere;
 //! * [`datatypes`]: the datatypes whose octets differ;
 //! * [`warfare`]: the interactions of fires and detonations;
+//! * [`radio`]: the radios, their receivers and their signals;
 //! * [`tag`]: the user-supplied tag, which gives a date.
 //!
 //! The two versions share the names of classes and attributes but not their octets: a federation execution
@@ -16,5 +17,6 @@ pub mod datatypes;
 pub mod entity;
 pub mod names;
 pub mod parameters;
+pub mod radio;
 pub mod tag;
 pub mod warfare;
