@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::dis::mapping::v3::Loss;
 use crate::dis::names::pdu_type_name;
 
 /// Counters since the gateway started.
@@ -62,17 +63,26 @@ pub struct Stats {
     /// Times a simulator was given another hour, its clock being more than three quarters of an hour from that of
     /// the gateway (RPR FOM 3.0, whose dates have an hour that DIS timestamps do not give).
     pub hours_chosen_again: u64,
+    /// RPR FOM 3.0: PDUs and values that said something the other side has no place for.
+    pub not_carried: BTreeMap<Loss, u64>,
+    /// RPR FOM 3.0: object names, in what was sent to DIS, that give no DIS identifier.
+    pub unknown_names: u64,
 }
 
 impl Stats {
     /// Total of a counter by type.
-    pub fn total(counts: &BTreeMap<u8, u64>) -> u64 {
+    pub fn total<K>(counts: &BTreeMap<K, u64>) -> u64 {
         counts.values().sum()
     }
 
     fn by_type(counts: &BTreeMap<u8, u64>) -> String {
         let parts: Vec<String> =
             counts.iter().map(|(kind, count)| format!("{} {count}", pdu_type_name(*kind))).collect();
+        if parts.is_empty() { "none".to_owned() } else { parts.join(", ") }
+    }
+
+    fn by_loss(counts: &BTreeMap<Loss, u64>) -> String {
+        let parts: Vec<String> = counts.iter().map(|(loss, count)| format!("{loss}: {count}")).collect();
         if parts.is_empty() { "none".to_owned() } else { parts.join(", ") }
     }
 
@@ -91,7 +101,8 @@ impl fmt::Display for Stats {
              DIS out: {} PDUs ({}), heartbeats {}, encode errors {}; federation out: registered {}, updates {}, \
              interactions {}, timed out {}, deactivated {}; federation in: discovered {}, removed {}, \
              interactions {}, conflicts {}, from DIS through a gateway {}, unreadable values {}; \
-             entities without an object class {} ({}), hours chosen again {}",
+             entities without an object class {} ({}), hours chosen again {}; \
+             not carried {} ({}), names without a DIS identifier {}",
             self.datagrams_in,
             Self::total(&self.pdus_in),
             Self::by_type(&self.pdus_in),
@@ -122,6 +133,9 @@ impl fmt::Display for Stats {
             Self::total(&self.without_class),
             Self::by_kind(&self.without_class),
             self.hours_chosen_again,
+            Self::total(&self.not_carried),
+            Self::by_loss(&self.not_carried),
+            self.unknown_names,
         )
     }
 }

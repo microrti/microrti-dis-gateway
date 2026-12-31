@@ -22,7 +22,7 @@ mod warfare;
 mod wire;
 
 /// The files of `tests/` with an executable of their own (see `Cargo.toml`).
-const OWN_EXECUTABLE: &[&str] = &[];
+const OWN_EXECUTABLE: &[&str] = &["losses_log"];
 
 /// Cargo does not build the files of `tests/` on its own (`autotests = false`): a file missing from the
 /// list above would never run.

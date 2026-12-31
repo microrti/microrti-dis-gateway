@@ -52,6 +52,11 @@ sha2 = "0.11"
 name = "integration"
 path = "tests/main.rs"
 
+# It reads what the core logs, with a subscriber of its own.
+[[test]]
+name = "losses_log"
+path = "tests/losses_log.rs"
+
 [lints.rust]
 unsafe_code = "forbid"
 

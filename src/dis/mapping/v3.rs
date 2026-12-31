@@ -5,14 +5,17 @@
 //! variable parameter records of a type DIS 7 does not define.
 //!
 //! An entity names others (the parent it separated from, one it is associated with) by an identifier in DIS and by an
-//! object instance name in the federation: the functions below take what turns one into the other.
+//! object instance name in the federation: the functions below take what turns one into the other. An empty name, and
+//! one that no object has, are no identifier.
 
-use crate::rpr::ObjectClass;
+use std::collections::BTreeMap;
+
 use crate::rpr::datatypes::{EntityTypeStruct, MarkingStruct};
 use crate::rpr::v3::appearance::{self, States};
 use crate::rpr::v3::datatypes::{OtherParameters, ScaledQuaternion, SpatialVariant};
 use crate::rpr::v3::entity::EntityAttributes;
 use crate::rpr::v3::parameters::VariableParameter as Parameter;
+use crate::rpr::{AttributeName, ObjectClass};
 
 use super::super::appearance::{DEACTIVATED, FROZEN};
 use super::super::legacy::{AppearanceLayout, Legacy};
@@ -21,12 +24,21 @@ use super::super::wire::{
     EntityId, EntityType, Orientation, Reader, VariableParameter, Vec3f32, WireError, Writer,
 };
 
+pub mod loss;
+
+pub use loss::Loss;
+
 /// The bits of the PDU status of an Entity State that hold the LVC indicator.
 const LVC_SHIFT: u8 = 1;
 const LVC_MASK: u8 = 0b11;
 
 /// Length of the other parameters of dead reckoning.
 const OTHER_PARAMETERS_LEN: usize = 15;
+
+/// The last type of other parameters of dead reckoning, and of variable parameter records, that DIS 7 and the RPR FOM
+/// 3.0 define.
+const LAST_OTHER_PARAMETERS: u8 = 2;
+const LAST_VARIABLE_PARAMETER: u8 = 4;
 
 /// The other parameters of dead reckoning: their type, then what this type has. A type DIS does not define is
 /// nothing.
@@ -128,7 +140,7 @@ pub fn variable_parameter(
 /// The record of a variable parameter; none if the RPR FOM 3.0 does not define its type.
 pub fn variable_parameter_to_dis(
     parameter: &Parameter,
-    id_of: &dyn Fn(&str) -> EntityId,
+    id_of: &dyn Fn(&str) -> Option<EntityId>,
 ) -> Option<VariableParameter> {
     let mut writer = Writer::with_capacity(VariableParameter::LEN);
     let entity_type = |value: &EntityTypeStruct, writer: &mut Writer| EntityType::from(*value).write(writer);
@@ -149,7 +161,7 @@ pub fn variable_parameter_to_dis(
             writer.u8(*reason);
             writer.u8(*pre_entity);
             writer.zeros(1);
-            id_of(parent).write(&mut writer);
+            id_of(parent).unwrap_or(EntityId::NONE).write(&mut writer);
             writer.zeros(2);
             writer.u16(*station);
             writer.u16(*station_number);
@@ -171,7 +183,7 @@ pub fn variable_parameter_to_dis(
             writer.u8(*change);
             writer.u8(*status);
             writer.u8(*association);
-            id_of(object).write(&mut writer);
+            id_of(object).unwrap_or(EntityId::NONE).write(&mut writer);
             writer.u16(*own_station);
             writer.u8(*connection);
             writer.u8(*group_member);
@@ -221,12 +233,6 @@ pub fn entity_attributes(
         pdu.velocity,
         Some(&pdu.dead_reckoning),
     );
-    let states = States { appearance: pdu.appearance, capabilities: pdu.capabilities };
-    let domain = pdu.entity_type.domain;
-    let appearance = match legacy.profile(sender).appearance_layout {
-        Some(layout) => appearance::split_as(class, domain, class_of_layout(layout), states),
-        None => appearance::split(class, domain, states),
-    };
     EntityAttributes {
         entity_type: Some(pdu.entity_type.into()),
         entity_identifier: Some(pdu.entity_id.into()),
@@ -238,7 +244,17 @@ pub fn entity_attributes(
         variable_parameters: Some(
             pdu.variable_parameters.iter().filter_map(|record| variable_parameter(record, name_of)).collect(),
         ),
-        appearance,
+        appearance: split_appearance(pdu, class, legacy),
+    }
+}
+
+/// The attributes of the appearance and of the capabilities, laid out as the sender does.
+fn split_appearance(pdu: &EntityState, class: ObjectClass, legacy: &Legacy) -> BTreeMap<AttributeName, u8> {
+    let states = States { appearance: pdu.appearance, capabilities: pdu.capabilities };
+    let domain = pdu.entity_type.domain;
+    match legacy.profile(pdu.entity_id.address).appearance_layout {
+        Some(layout) => appearance::split_as(class, domain, class_of_layout(layout), states),
+        None => appearance::split(class, domain, states),
     }
 }
 
@@ -248,7 +264,7 @@ pub fn entity_state(
     attributes: &EntityAttributes,
     class: ObjectClass,
     deactivated: bool,
-    id_of: &dyn Fn(&str) -> EntityId,
+    id_of: &dyn Fn(&str) -> Option<EntityId>,
 ) -> Option<(EntityState, u8)> {
     let entity_id: EntityId = attributes.entity_identifier?.into();
     let entity_type: EntityType = attributes.entity_type?.into();

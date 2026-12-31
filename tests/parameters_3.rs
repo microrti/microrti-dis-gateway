@@ -64,7 +64,7 @@ fn every_record_has_the_octets_of_the_other_program_in_both_directions() {
     };
     let id_of = |name: &str| {
         let known = names.iter().find(|(_, known)| **known == name).map(|(id, _)| *id);
-        known.unwrap_or(if name == "dis.55.55.55" { EntityId::new(55, 55, 55) } else { EntityId::NONE })
+        known.or((name == "dis.55.55.55").then_some(EntityId::new(55, 55, 55)))
     };
     let (mut types, mut unlisted) = (BTreeMap::new(), 0);
     for Witness { title, records, layouts } in &arrays {

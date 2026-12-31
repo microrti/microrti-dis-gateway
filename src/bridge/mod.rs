@@ -34,6 +34,7 @@
 pub mod echo;
 pub mod stats;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime};
@@ -45,6 +46,7 @@ use crate::config::{Config, TranslateConfig, seconds};
 use crate::dis::frame::{Frame, FrameIssue, PduHeader, SplitOptions, split};
 use crate::dis::legacy::Legacy;
 use crate::dis::mapping;
+use crate::dis::mapping::v3::{Loss, loss};
 use crate::dis::names::pdu_type_name;
 use crate::dis::pdu::{
     self, Body, Detonation, EntityState, EntityStateUpdate, Fire, Receiver, Signal, Transmitter,
@@ -437,6 +439,24 @@ pub struct Bridge {
     stats: Stats,
 }
 
+/// What a federation object or interaction becomes on DIS.
+struct ForDis {
+    body: Body,
+    /// The PDU status.
+    status: u8,
+    /// What DIS has no place for.
+    losses: Vec<Loss>,
+    /// The names that give no DIS identifier.
+    unknown_names: Vec<String>,
+}
+
+impl ForDis {
+    /// A PDU without a status, from which nothing is missing.
+    fn whole(body: Body) -> Self {
+        ForDis { body, status: 0, losses: Vec::new(), unknown_names: Vec::new() }
+    }
+}
+
 /// How many PDUs the echo filter remembers at most.
 const ECHO_CAPACITY: usize = 1 << 16;
 
@@ -737,12 +757,40 @@ impl Bridge {
         }
     }
 
+    /// Counts what the other side has no place for; the first of each nature is logged.
+    fn count_losses(&mut self, losses: impl IntoIterator<Item = Loss>) {
+        for loss in losses {
+            if !self.stats.not_carried.keys().any(|known| known.is_like(&loss)) {
+                warn!(
+                    "the {} and DIS do not carry all that the other says: {loss} (logged once, then counted)",
+                    self.version
+                );
+            }
+            *self.stats.not_carried.entry(loss).or_insert(0) += 1;
+        }
+    }
+
+    /// Counts the object names that give no DIS identifier; the first one is logged.
+    fn count_unknown_names(&mut self, names: &[String]) {
+        if let (0, Some(name)) = (self.stats.unknown_names, names.first()) {
+            warn!(
+                name,
+                "an entity is named that has no DIS identifier: DIS is told that there is none (logged \
+                once, then counted)"
+            );
+        }
+        self.stats.unknown_names += names.len() as u64;
+    }
+
     /// What a PDU says of a DIS object: it is registered, or its values that changed are sent.
     fn dis_object(&mut self, dis: DisKey, state: DisState, heard: Heard) {
         let (class, values) = match self.translated(&state) {
             Some((class, values)) => (Some(class), values),
             None => (None, AttributeValues::new()),
         };
+        if let (RprVersion::V3, Some(class), DisState::Entity(pdu, status)) = (self.version, class, &state) {
+            self.count_losses(loss::of_entity_state(pdu, *status, class, &self.config.legacy));
+        }
         let known = self.dis_objects.get(&dis).map(|object| object.class);
         if known.is_some_and(|known| known != class) {
             // The entity changed type to another class: a new object of the right class.
@@ -964,6 +1012,21 @@ impl Bridge {
 
     fn id_of(&self, name: &str) -> EntityId {
         self.key_of_name(name).map(|key| key.entity()).unwrap_or(EntityId::NONE)
+    }
+
+    /// The DIS identifier of an entity that an object or an interaction of the RPR FOM 3.0 names: that of a known
+    /// object, or the one the name itself gives when it is as [`DisKey::object_name`] makes them for an entity.
+    /// Another name gives none, and is added to `unknown`.
+    fn id_of_other(&self, name: &str, unknown: &RefCell<Vec<String>>) -> Option<EntityId> {
+        if let Some(DisKey::Entity(id)) = self.key_of_name(name) {
+            return Some(id);
+        }
+        // An object that does not speak for its identifier is known all the same.
+        let known = self.hla_by_name.get(name).and_then(|handle| self.hla_objects.get(handle));
+        if !name.is_empty() && known.is_none_or(|object| object.dis.is_none()) {
+            unknown.borrow_mut().push(name.to_owned());
+        }
+        None
     }
 
     fn send_interaction(&mut self, class: InteractionClass, values: ParameterValues, tag: Bytes) {
@@ -1211,9 +1274,8 @@ impl Bridge {
         }
     }
 
-    /// The PDU of a federation object at `at` and its status: its position extrapolated from the last `Spatial`
-    /// it reported.
-    fn federation_pdu(&self, object: &HlaObject, at: Moment, leaving: bool) -> Option<(Body, u8)> {
+    /// The PDU of a federation object at `at`: its position extrapolated from the last `Spatial` it reported.
+    fn federation_pdu(&self, object: &HlaObject, at: Moment, leaving: bool) -> Option<ForDis> {
         let elapsed = object.spatial_at.map(|since| at.now.saturating_duration_since(since));
         let body = match object.kind {
             Kind::Entity if self.version == RprVersion::V3 => {
@@ -1224,9 +1286,16 @@ impl Bridge {
                 if let (Some(spatial), Some(elapsed)) = (&mut attributes.spatial, elapsed) {
                     *spatial = extrapolated_variant(spatial, elapsed);
                 }
-                let id_of = |name: &str| self.id_of(name);
+                let unknown = RefCell::default();
+                let id_of = |name: &str| self.id_of_other(name, &unknown);
                 let (state, status) = mapping::v3::entity_state(&attributes, object.class, leaving, &id_of)?;
-                return Some((Body::EntityState(state), status));
+                let parameters = attributes.variable_parameters.unwrap_or_default();
+                return Some(ForDis {
+                    body: Body::EntityState(state),
+                    status,
+                    losses: loss::unlisted_parameters(&parameters).collect(),
+                    unknown_names: unknown.into_inner(),
+                });
             }
             Kind::Entity => {
                 let (mut attributes, issues) = EntityAttributes::decode(&object.values);
@@ -1258,7 +1327,7 @@ impl Bridge {
                 mapping::receiver_pdu(&attributes, heard).map(Body::Receiver)
             }
         };
-        body.map(|body| (body, 0))
+        body.map(ForDis::whole)
     }
 
     /// Sends a federation object to DIS; whether a PDU went.
@@ -1267,8 +1336,8 @@ impl Bridge {
         if object.conflict || object.from_gateway || object.dis.is_none() {
             return false;
         }
-        let Some((body, status)) = self.federation_pdu(object, at, false) else { return false };
-        self.send_pdu(&body, status, timestamp, at);
+        let Some(made) = self.federation_pdu(object, at, false) else { return false };
+        self.send_made(made, timestamp, at);
         if let Some(object) = self.hla_objects.get_mut(handle) {
             object.sent_at = Some(at.now);
         }
@@ -1281,9 +1350,9 @@ impl Bridge {
         if object.sent_at.is_none() || object.conflict || object.from_gateway {
             return;
         }
-        if let Some((body, status)) = self.federation_pdu(object, at, true) {
+        if let Some(made) = self.federation_pdu(object, at, true) {
             let timestamp = self.now_timestamp(at);
-            self.send_pdu(&body, status, timestamp, at);
+            self.send_made(made, timestamp, at);
         }
     }
 
@@ -1365,7 +1434,7 @@ impl Bridge {
                 }
             }
         };
-        self.send_pdu(&body, 0, timestamp, at);
+        self.send_made(ForDis::whole(body), timestamp, at);
     }
 
     /// The DIS transmitter of a federation signal, `None` when unknown or when it is a DIS transmitter
@@ -1460,6 +1529,13 @@ impl Bridge {
 
     fn now_timestamp(&self, at: Moment) -> u32 {
         timestamp_at(at.wall, self.config.absolute_timestamps)
+    }
+
+    /// Sends a PDU, and counts what is missing from it.
+    fn send_made(&mut self, made: ForDis, timestamp: u32, at: Moment) {
+        self.count_losses(made.losses);
+        self.count_unknown_names(&made.unknown_names);
+        self.send_pdu(&made.body, made.status, timestamp, at);
     }
 
     fn send_pdu(&mut self, body: &Body, status: u8, timestamp: u32, at: Moment) {

@@ -10,9 +10,12 @@ use microrti_dis_gateway::bridge::{Bridge, BridgeConfig, HlaCommand, HlaEvent, M
 use microrti_dis_gateway::dis::appearance::{DEACTIVATED, FROZEN};
 use microrti_dis_gateway::dis::frame::{PduHeader, SplitOptions, split};
 use microrti_dis_gateway::dis::legacy::{AppearanceLayout, Legacy, SenderProfile};
-use microrti_dis_gateway::dis::pdu::{self, Body, EntityState, EntityStateUpdate, Transmitter};
+use microrti_dis_gateway::dis::mapping::v3::Loss;
+use microrti_dis_gateway::dis::pdu::{self, Body, EntityState, EntityStateUpdate, Marking, Transmitter};
 use microrti_dis_gateway::dis::timestamp::{microseconds, timestamp_at};
-use microrti_dis_gateway::dis::wire::{EntityId, EntityType, Orientation, Vec3f32, Vec3f64};
+use microrti_dis_gateway::dis::wire::{
+    EntityId, EntityType, Orientation, VariableParameter, Vec3f32, Vec3f64,
+};
 use microrti_dis_gateway::geo::{
     DeadReckoning, EulerAngles, KinematicState, Vector3, extrapolate_in_body_axes,
 };
@@ -22,8 +25,9 @@ use microrti_dis_gateway::rpr::names::attributes_of;
 use microrti_dis_gateway::rpr::v3::appearance::{States, join, split as split_states};
 use microrti_dis_gateway::rpr::v3::datatypes::{OtherParameters, SpatialVariant};
 use microrti_dis_gateway::rpr::v3::names::attr as attr_3;
+use microrti_dis_gateway::rpr::v3::parameters::{Layout, VariableParameter as Parameter};
 use microrti_dis_gateway::rpr::v3::tag::UserTag;
-use microrti_dis_gateway::rpr::{AttributeName, AttributeValues, EntityAttributes, ObjectClass, attr};
+use microrti_dis_gateway::rpr::{AttributeName, AttributeValues, EntityAttributes, ObjectClass, attr, v3};
 
 use crate::common::{encode, ground_vehicle};
 use crate::reference::Numbers;
@@ -551,7 +555,7 @@ fn a_clock_that_does_not_run_is_given_another_hour_and_counted() {
             hear_at(&mut bridge, &entity(1, 1, 1), stopped, at.after(Duration::from_secs(60 * minutes)));
         }
         assert_eq!(bridge.stats().hours_chosen_again, expected, "{version}");
-        assert!(bridge.stats().to_string().ends_with(&format!("hours chosen again {expected}")));
+        assert!(bridge.stats().to_string().contains(&format!("hours chosen again {expected};")));
     }
 }
 
@@ -670,4 +674,209 @@ fn nothing_of_the_rpr_fom_2_is_sent_to_a_federation_on_the_rpr_fom_3() {
     let (as_version_2, _) = EntityAttributes::decode(&values);
     assert!(as_version_2.flags.is_empty(), "{:?}", as_version_2.flags);
     assert_eq!((as_version_2.damage_state, as_version_2.camouflage_type), (None, None));
+}
+
+/// Hears an Entity State with this PDU status.
+fn hear_with_status(bridge: &mut Bridge, state: &EntityState, status: u8) {
+    let mut pdu = encode(&Body::EntityState(state.clone()), 7, 1);
+    pdu[10] = status;
+    bridge.on_datagram(&pdu, source(), start());
+    commands(bridge);
+}
+
+/// What one PDU made the core count as not carried.
+fn lost(config: BridgeConfig, state: &EntityState, status: u8) -> Vec<(Loss, u64)> {
+    let mut bridge = connected(config, start());
+    hear_with_status(&mut bridge, state, status);
+    bridge.stats().not_carried.iter().map(|(loss, count)| (*loss, *count)).collect()
+}
+
+fn record(record_type: u8) -> VariableParameter {
+    VariableParameter { record_type, data: [0; 15] }
+}
+
+#[test]
+fn what_the_federation_has_no_place_for_is_counted() {
+    let tank = entity(1, 1, 1);
+    let plain = || BridgeConfig::default();
+    assert_eq!(lost(plain(), &tank, 0), []);
+    for algorithm in [0, 10, 255] {
+        let mut state = tank.clone();
+        state.dead_reckoning.algorithm = algorithm;
+        assert_eq!(lost(plain(), &state, 0), [(Loss::Algorithm(algorithm), 1)]);
+    }
+    for algorithm in 1..=9 {
+        let mut state = tank.clone();
+        state.dead_reckoning.algorithm = algorithm;
+        assert_eq!(lost(plain(), &state, 0), [], "algorithm {algorithm}");
+    }
+    // What the profile of a sender says of its algorithm is what counts.
+    let forced = |number| {
+        let mut config = BridgeConfig::default();
+        let profile = SenderProfile { site: 1, dead_reckoning: Some(number), ..SenderProfile::default() };
+        config.legacy = Legacy::new(false, &[profile]);
+        config
+    };
+    let mut silent = tank.clone();
+    silent.dead_reckoning.algorithm = 0;
+    assert_eq!(lost(forced(4), &silent, 0), []);
+    assert_eq!(lost(forced(0), &tank, 0), [(Loss::Algorithm(0), 1)]);
+
+    for (kind, expected) in [(2, vec![]), (3, vec![(Loss::OtherParameters(3), 1)])] {
+        let mut state = tank.clone();
+        state.dead_reckoning.other[0] = kind;
+        assert_eq!(lost(plain(), &state, 0), expected);
+    }
+    let mut state = tank.clone();
+    state.variable_parameters = vec![record(4), record(5), record(200), record(5)];
+    assert_eq!(
+        lost(plain(), &state, 0),
+        [(Loss::VariableParameter(5), 2), (Loss::VariableParameter(200), 1)]
+    );
+}
+
+#[test]
+fn what_an_environmental_entity_does_not_carry_is_counted() {
+    let mut bare = entity(4, 0, 1);
+    bare.force_id = 0;
+    bare.marking = Marking::default();
+    bare.appearance = 0;
+    bare.capabilities = 0;
+    bare.variable_parameters = Vec::new();
+    bare.alternative_type = bare.entity_type;
+    let count = |state: &EntityState, status| {
+        let losses = lost(BridgeConfig::default(), state, status);
+        assert!(losses.iter().all(|(loss, _)| *loss == Loss::EnvironmentalEntity), "{losses:?}");
+        losses.len()
+    };
+    assert_eq!(count(&bare, 0), 0);
+    bare.alternative_type = EntityType::default();
+    assert_eq!(count(&bare, 0), 0, "no second type");
+    assert_eq!(count(&bare, 1 << 1), 1, "the LVC indicator");
+    assert_eq!(count(&EntityState { force_id: 1, ..bare.clone() }, 0), 1);
+    let marking = Marking { character_set: Marking::ASCII, octets: *b"SMOKE\0\0\0\0\0\0" };
+    assert_eq!(count(&EntityState { marking, ..bare.clone() }, 0), 1);
+    let other = EntityType { category: 9, ..bare.entity_type };
+    assert_eq!(count(&EntityState { alternative_type: other, ..bare.clone() }, 0), 1);
+    let parts = vec![record(0)];
+    assert_eq!(count(&EntityState { variable_parameters: parts, ..bare.clone() }, 0), 1);
+    assert_eq!(count(&EntityState { capabilities: 1, ..bare.clone() }, 0), 1);
+    // The bits of the appearance: those the decision on the fourth gate lists, and no other.
+    for bit in (0..32).filter(|bit| *bit != 23) {
+        let state = EntityState { appearance: 1 << bit, ..bare.clone() };
+        let listed = matches!(bit, 0..=15 | 20 | 22 | 24..=30);
+        assert_eq!(count(&state, 0), usize::from(listed), "bit {bit}");
+    }
+}
+
+#[test]
+fn an_update_is_counted_as_an_entity_state_is_and_the_count_is_shown() {
+    let mut bridge = bridge();
+    let mut state = entity(1, 1, 5);
+    state.dead_reckoning.algorithm = 0;
+    hear(&mut bridge, &state, start());
+    let update = EntityStateUpdate {
+        entity_id: state.entity_id,
+        velocity: state.velocity,
+        location: state.location,
+        orientation: state.orientation,
+        appearance: state.appearance,
+        variable_parameters: vec![record(7)],
+    };
+    bridge.on_datagram(&encode(&Body::EntityStateUpdate(update), 7, 1), source(), start());
+    let expected = BTreeMap::from([(Loss::Algorithm(0), 2), (Loss::VariableParameter(7), 1)]);
+    assert_eq!(bridge.stats().not_carried, expected);
+    let shown = "not carried 3 (dead reckoning algorithm 0 sent as 2: 2, variable parameters of type 7: 1)";
+    assert!(bridge.stats().to_string().contains(shown), "{}", bridge.stats());
+
+    // The RPR FOM 2.0 is as it was: nothing is counted.
+    let mut bridge = Bridge::new(BridgeConfig::default());
+    bridge.hla_connected(V2, start());
+    hear(&mut bridge, &state, start());
+    assert_eq!(bridge.stats().not_carried, BTreeMap::new());
+}
+
+/// The values of an aircraft of the federation, 1.2.9, that names these objects in associations.
+fn naming(names: &[&str], others: &[u8]) -> (ObjectClass, AttributeValues) {
+    let (class, values) = values_of(&entity(1, 2, 9));
+    let (mut attributes, _) = v3::entity::EntityAttributes::decode(&values);
+    let association = |name: &&str| Parameter::Association {
+        change: 0,
+        status: 0,
+        association: 0,
+        object: (*name).to_owned(),
+        own_station: 0,
+        connection: 0,
+        group_member: 0,
+        group: 0,
+    };
+    let records = names.iter().map(association).chain(others.iter().map(|kind| Parameter::Other(*kind)));
+    attributes.variable_parameters = Some(records.collect());
+    (class, attributes.encode(class, Layout::Literal))
+}
+
+/// The entity numbers the associations of the first Entity State sent give.
+fn associated(bridge: &mut Bridge) -> Vec<(u16, u16, u16)> {
+    let sent = entity_states(bridge);
+    let records = &sent.first().expect("an Entity State").1.variable_parameters;
+    let id = |record: &VariableParameter| {
+        let number = |at: usize| u16::from_be_bytes([record.data[at], record.data[at + 1]]);
+        (number(3), number(5), number(7))
+    };
+    records.iter().map(id).collect()
+}
+
+#[test]
+fn a_name_that_gives_no_identifier_is_counted() {
+    let at = start();
+    let mut bridge = bridge();
+    // An entity of the federation, 7.8.9, known by its name `hla-2`.
+    let mut known = entity(1, 1, 1);
+    known.entity_id = EntityId::new(7, 8, 9);
+    let (class, values) = values_of(&known);
+    discover(&mut bridge, 2, class, &values, Bytes::new(), at);
+    entity_states(&mut bridge);
+    let names = ["hla-2", "dis.9.9.9", "", "Blue-7", "dis.1.2.3.tx1"];
+    let (class, values) = naming(&names, &[200]);
+    discover(&mut bridge, 1, class, &values, Bytes::new(), at);
+    assert_eq!(associated(&mut bridge), [(7, 8, 9), (9, 9, 9), (0, 0, 0), (0, 0, 0), (0, 0, 0)]);
+    assert_eq!(bridge.stats().unknown_names, 2, "Blue-7 and the radio");
+    assert_eq!(bridge.stats().not_carried, BTreeMap::from([(Loss::VariableParameter(200), 1)]));
+    assert!(bridge.stats().to_string().contains("names without a DIS identifier 2"));
+    // Each PDU that goes to DIS counts again: here a heartbeat.
+    bridge.on_tick(at.after(Duration::from_secs(5)));
+    assert_eq!(bridge.stats().unknown_names, 4);
+}
+
+/// An entity is named before it is there, from either side.
+#[test]
+fn an_entity_named_before_it_is_there_keeps_its_name_and_identifier() {
+    let at = start();
+    // From DIS: the name is the one the entity is registered under when it is heard.
+    let mut bridge = bridge();
+    let mut state = entity(1, 2, 1);
+    state.variable_parameters =
+        vec![VariableParameter { record_type: 2, data: [1, 2, 0, 0, 1, 0, 2, 0, 7, 0, 0, 0, 0, 0, 0] }];
+    let sent = hear(&mut bridge, &state, at);
+    let [HlaCommand::Register { values, .. }] = &sent[..] else { panic!("{sent:?}") };
+    let (attributes, _) = v3::entity::EntityAttributes::decode(values);
+    let parameters = attributes.variable_parameters.expect("parameters");
+    let [Parameter::Separation { parent, .. }] = &parameters[..] else { panic!("{parameters:?}") };
+    assert_eq!(parent, "dis.1.2.7");
+    let sent = hear(&mut bridge, &entity(1, 1, 7), at);
+    assert!(matches!(&sent[..], [HlaCommand::Register { name, .. }] if name == parent), "{sent:?}");
+
+    // From the federation: an object named before it is discovered gives no identifier, then does.
+    let (class, values) = naming(&["hla-3"], &[]);
+    discover(&mut bridge, 1, class, &values, Bytes::new(), at);
+    assert_eq!(associated(&mut bridge), [(0, 0, 0)]);
+    let mut late = entity(1, 1, 1);
+    late.entity_id = EntityId::new(7, 8, 9);
+    let (class, values) = values_of(&late);
+    discover(&mut bridge, 3, class, &values, Bytes::new(), at);
+    entity_states(&mut bridge);
+    bridge.on_tick(at.after(Duration::from_secs(5)));
+    let sent = entity_states(&mut bridge);
+    let aircraft = sent.iter().find(|(_, state)| state.entity_id.number == 9).expect("its heartbeat");
+    assert_eq!(aircraft.1.variable_parameters[0].data[3..9], [0, 7, 0, 8, 0, 9]);
 }
