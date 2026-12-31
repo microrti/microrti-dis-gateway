@@ -7,6 +7,8 @@ versions of MicroRTI, whose published crates it uses (`microrti-client` and `mic
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
 ### Added
 
 - **The gateway runs on the RPR FOM 3.0** (SISO-STD-001.1-2025) as well as on 2.0, and takes the version from
