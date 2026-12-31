@@ -324,9 +324,9 @@ What the gateway is checked against, apart from its own tests:
   requested by another federate fails at once, what DIS sent meanwhile arriving after it.
 
 * **RPR FOM 3.0**: a Python federate reads the values by hand from SISO-STD-001-2025; the values of a trial
-  are also decoded by the public decoder of SimWeaver Junction (BSD-3-Clause). It reads all of them, except
-  that it omits the padding after an alternative of no data when it writes them back, and that it does not read
-  the literal form of `VariableParametersArray` (it reads the aligned one).
+  are also decoded by the public decoder of SimWeaver Junction (BSD-3-Clause). Two differences: written back,
+  its values have no padding after an alternative of no data, and it misreads some values of
+  `VariableParametersArray` in the literal form (it reads the aligned one).
 
 Not verified yet:
 
