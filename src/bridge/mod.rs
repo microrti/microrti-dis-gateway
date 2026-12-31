@@ -1296,8 +1296,12 @@ impl Bridge {
         if values.contains_key(&attr::SPATIAL) {
             object.spatial_at = Some(at.now);
         }
-        object.values.extend(values);
         let kind = object.kind;
+        if self.version == RprVersion::V3 {
+            // Counted as the values arrive, not at each PDU made of them.
+            self.stats.unreadable_values += unreadable(kind, &values) as u64;
+        }
+        object.values.extend(values);
         let version = self.version;
         let dis = match kind {
             Kind::Entity => {
@@ -1850,6 +1854,15 @@ impl Bridge {
                 debug!(pdu = pdu_type_name(body.pdu_type()), "PDU not sent: {error}");
             }
         }
+    }
+}
+
+/// How many of the values reflected by an object of the RPR FOM 3.0 cannot be read.
+fn unreadable(kind: Kind, values: &AttributeValues) -> usize {
+    match kind {
+        Kind::Entity => v3::entity::EntityAttributes::decode(values).1.len(),
+        Kind::Transmitter => v3::radio::TransmitterAttributes::decode(values).1.len(),
+        Kind::Receiver => v3::radio::ReceiverAttributes::decode(values).1.len(),
     }
 }
 

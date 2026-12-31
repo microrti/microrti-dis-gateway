@@ -888,3 +888,21 @@ fn an_entity_named_before_it_is_there_keeps_its_name_and_identifier() {
     let aircraft = sent.iter().find(|(_, state)| state.entity_id.number == 9).expect("its heartbeat");
     assert_eq!(aircraft.1.variable_parameters[0].data[3..9], [0, 7, 0, 8, 0, 9]);
 }
+
+/// A value another federate encodes wrongly is not passed over in silence: here a `Spatial` without the padding after
+/// its discriminant of no other parameters (IEEE 1516.2-2025, 4.14.10.2), which keeps the entity off DIS.
+#[test]
+fn an_unreadable_value_of_a_federation_object_is_counted() {
+    let at = start();
+    let (class, values) = values_of(&entity(1, 2, 9));
+    let mut short = values.clone();
+    let spatial = short[&attr::SPATIAL].clone();
+    short.insert(attr::SPATIAL, spatial.slice(..spatial.len() - 3));
+    let mut bridge = bridge();
+    discover(&mut bridge, 1, class, &short, Bytes::new(), at);
+    assert!(entity_states(&mut bridge).is_empty());
+    assert_eq!(bridge.stats().unreadable_values, 1);
+    bridge.on_hla(HlaEvent::Reflected { object: handle(1), values, tag: Bytes::new() }, at);
+    assert_eq!(entity_states(&mut bridge).len(), 1);
+    assert_eq!(bridge.stats().unreadable_values, 1);
+}
