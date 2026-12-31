@@ -1103,7 +1103,7 @@ impl Bridge {
     }
 
     fn detonation(&mut self, pdu: &Detonation, status: u8, tag: Bytes) {
-        if self.owned_by_federation(&DisKey::Entity(pdu.firing)) {
+        if !self.explosion_of_dis(pdu, status) && self.owned_by_federation(&DisKey::Entity(pdu.firing)) {
             return;
         }
         let (class, values) = match self.version {
@@ -1119,6 +1119,17 @@ impl Bridge {
             }
         };
         self.send_interaction(class, values, tag);
+    }
+
+    /// Whether a Detonation PDU is, on the RPR FOM 3.0, an explosion of an entity that is not of the federation. Its
+    /// simulation says it, whatever the source: what an entity of the federation destroys is news to it (IEEE
+    /// 1278.1-2012, 5.4.4). The RPR FOM 2.0 has no `Explosion`, and keeps the rule of the munitions.
+    fn explosion_of_dis(&self, pdu: &Detonation, status: u8) -> bool {
+        let exploded = if pdu.target.is_none() { pdu.munition } else { pdu.target };
+        self.version == RprVersion::V3
+            && mapping::v3::warfare::detonation_indicator(status) == 2
+            && !exploded.is_none()
+            && !self.hla_by_dis.contains_key(&DisKey::Entity(exploded))
     }
 
     fn transmitter(&mut self, pdu: Transmitter, status: u8, version: u8, heard: Heard) {
@@ -1604,7 +1615,8 @@ impl Bridge {
             Some(DisKey::Entity(id)) => Some(id),
             _ => None,
         };
-        // The entity whose event it is, then the PDU: none if that entity is one of DIS.
+        // The entity whose event it is, then the PDU: none if that entity is one of DIS. An explosion is about what
+        // exploded: an object of the federation is news to DIS whoever caused it.
         let mut losses = Vec::new();
         let (unreadable, made) = if let Some((fire, issues)) = v3::warfare::Fire::decode(class, values) {
             let made = (!self.is_dis_object(&fire.firing_object)).then(|| {
@@ -1613,12 +1625,15 @@ impl Bridge {
             });
             (issues.len(), made)
         } else if let Some((detonation, issues)) = v3::warfare::Detonation::decode(class, values) {
-            let firing = match &detonation.detonated {
-                Detonated::Munition { firing_object, .. } => firing_object,
-                Detonated::Expendable { launching_object, .. } => launching_object,
-                Detonated::Explosion { source_object, .. } => source_object,
+            let (firing, exploded) = match &detonation.detonated {
+                Detonated::Munition { firing_object, .. } => (firing_object, None),
+                Detonated::Expendable { launching_object, .. } => (launching_object, None),
+                Detonated::Explosion { source_object, exploded_object, .. } => {
+                    (source_object, Some(exploded_object))
+                }
             };
-            let made = (!self.is_dis_object(firing)).then(|| {
+            let ours = exploded.is_some_and(|name| self.is_federation_object(name));
+            let made = (ours || !self.is_dis_object(firing)).then(|| {
                 let (pdu, status) = mapping::v3::warfare::detonation_to_dis(&detonation, &id_of, &issuer);
                 (Body::Detonation(pdu), status)
             });
@@ -1660,6 +1675,12 @@ impl Bridge {
         }
         self.dis_by_name.contains_key(name)
             || DisKey::from_object_name(name).is_some_and(|key| self.dis_objects.contains_key(&key))
+    }
+
+    /// Whether a name is that of a federation object that speaks for its DIS identifier.
+    fn is_federation_object(&self, name: &str) -> bool {
+        let object = self.hla_by_name.get(name).and_then(|handle| self.hla_objects.get(handle));
+        object.is_some_and(|object| !object.conflict && !object.from_gateway)
     }
 
     /// The DIS transmitters a federation signal goes out from: none when unknown, or when it is a DIS transmitter

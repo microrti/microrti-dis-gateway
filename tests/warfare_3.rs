@@ -362,6 +362,35 @@ fn events_are_not_sent_back_to_where_their_entity_lives() {
     assert_eq!(heard_from_the_federation(&mut bridge, case.class, &case.values, Bytes::new()).len(), 1);
 }
 
+/// An explosion is about what exploded, which its simulation says, not about what caused it (IEEE 1278.1-2012, 5.4.4;
+/// SISO-STD-001-2025, 7.13.2.7): what one side destroys of the other is news to it.
+#[test]
+fn an_explosion_crosses_when_what_exploded_is_of_the_side_that_says_it() {
+    let mut bridge = with_two_entities();
+    let (dis, federation) = (EntityId::new(1, 2, 3), EntityId::new(7, 8, 9));
+    // DIS says that its entity exploded, because of the federation's.
+    let body = Body::Detonation(explosion(federation, dis));
+    let (class, values, _) = said(&mut bridge, &datagram(&body, 0x20), start());
+    assert_eq!(class, InteractionClass::Explosion);
+    assert_eq!(name(&values, "SourceObjectIdentifier"), "hla-2");
+    assert_eq!(name(&values, "ExplodedObjectIdentifier"), "dis.1.2.3");
+    // The federation says that its entity exploded, because of the DIS one.
+    let case = witnesses().into_iter().find(|case| case.title == "explosion-of-the-target").expect("a case");
+    let mut values = case.values.clone();
+    values.insert("SourceObjectIdentifier", text("dis.1.2.3"));
+    values.insert("ExplodedObjectIdentifier", text("hla-2"));
+    let pdus = heard_from_the_federation(&mut bridge, case.class, &values, Bytes::new());
+    let [sent] = &pdus[..] else { panic!("{pdus:?}") };
+    let (header, Body::Detonation(sent)) = read(sent) else { panic!("not a Detonation PDU") };
+    assert_eq!((header.status, sent.firing, sent.target), (0x20, dis, federation));
+    assert_eq!(bridge.stats().owned_by_federation, 0);
+    // All of the federation: what the gateway, or another, sent there.
+    let echo = Body::Detonation(explosion(federation, federation));
+    bridge.on_datagram(&datagram(&echo, 0x20), source(), start());
+    assert_eq!(drain(&mut bridge), (Vec::new(), Vec::new()));
+    assert_eq!(bridge.stats().owned_by_federation, 1);
+}
+
 #[test]
 fn nothing_of_the_warfare_crosses_when_it_is_switched_off() {
     let mut config = BridgeConfig::default();
